@@ -14,10 +14,11 @@ jobs:
         include:
           - name: macOS Apple Silicon
             target: aarch64-apple-darwin
-          - name: macOS Intel
-            target: x86_64-apple-darwin
+          # Intel-Build bei Bedarf wieder aktivieren:
+          # - name: macOS Intel
+          #   target: x86_64-apple-darwin
     name: ${{ matrix.name }}
-    runs-on: macos-latest
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
