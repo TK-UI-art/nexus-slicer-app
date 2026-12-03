@@ -39,7 +39,8 @@ jobs:
         run: |
           gh api repos/OrcaSlicer/OrcaSlicer/releases/latest > release.json
           jq -r '.tag_name' release.json | tee orca-version.txt
-          ASSET=$(jq -r '[.assets[].name | select(test("AppImage$"))] | (map(select(test("Ubuntu2404"))) + .)[0]' release.json)
+          jq -r '.assets[].name' release.json
+          ASSET=$(jq -r '[.assets[].name | select(test("AppImage$")) | select(test("aarch64|arm64"; "i") | not)] | (map(select(test("Ubuntu2404"))) + .)[0]' release.json)
           echo "Lade $ASSET"
           gh release download "$(cat orca-version.txt)" --repo OrcaSlicer/OrcaSlicer --pattern "$ASSET" --output orca.AppImage
           chmod +x orca.AppImage
