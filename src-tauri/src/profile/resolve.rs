@@ -185,8 +185,8 @@ mod tests {
     }
 
     /// Kleiner Profilbaum mit zwei Herstellern, die beide „common“ heißen lassen.
-    fn fixture() -> PathBuf {
-        let root = std::env::temp_dir().join(format!("nexus-resolve-{}", std::process::id()));
+    fn fixture(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("nexus-resolve-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         write(&root.join("Custom.json"), json!({
             "machine_list": [
@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn kette_wird_zusammengefuehrt_gleicher_hersteller_bevorzugt() {
-        let root = fixture();
+        let root = fixture("kette");
         let sp = SystemProfiles::load(&root).unwrap();
         let m = sp.resolve(Kind::Machine, "Meine 0.4").unwrap();
         assert_eq!(m["gcode_flavor"], "klipper", "Elternteil vom selben Hersteller");
@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn benutzerprofil_wird_flach_und_kompatibel() {
-        let root = fixture();
+        let root = fixture("flach");
         let sp = SystemProfiles::load(&root).unwrap();
         let user = json!({"type": "process", "name": "Mein Prozess", "inherits": "0.2 Standard", "from": "User", "wall_loops": "3"});
         let flat = sp.flatten(Kind::Process, user.as_object().unwrap()).unwrap();
@@ -241,7 +241,7 @@ mod tests {
 
     #[test]
     fn filament_aus_bibliothek() {
-        let root = fixture();
+        let root = fixture("filament");
         let sp = SystemProfiles::load(&root).unwrap();
         let user = json!({"type": "filament", "name": "F", "inherits": "Generic PLA", "hot_plate_temp": ["60"]});
         let flat = sp.flatten(Kind::Filament, user.as_object().unwrap()).unwrap();
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn unbekanntes_elternprofil_wird_gemeldet() {
-        let root = fixture();
+        let root = fixture("unbekannt");
         let sp = SystemProfiles::load(&root).unwrap();
         let user = json!({"inherits": "Gibt es nicht"});
         let err = sp.flatten(Kind::Machine, user.as_object().unwrap()).unwrap_err().to_string();
