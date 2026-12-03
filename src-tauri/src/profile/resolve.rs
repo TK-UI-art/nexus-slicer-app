@@ -56,6 +56,8 @@ struct Entry {
 pub struct SystemProfiles {
     pub root: PathBuf,
     index: HashMap<(Kind, String), Vec<Entry>>,
+    /// Indexdateien, die nicht gelesen werden konnten (für Fehlermeldungen).
+    pub skipped: Vec<String>,
 }
 
 fn read_json(path: &Path) -> Result<Value, ProfileError> {
@@ -67,6 +69,7 @@ impl SystemProfiles {
     /// Liest alle Herstellerindizes im Ordner `root` (z. B. `resources/profiles`).
     pub fn load(root: &Path) -> Result<Self, ProfileError> {
         let mut index: HashMap<(Kind, String), Vec<Entry>> = HashMap::new();
+        let mut skipped = Vec::new();
         let mut manifests: Vec<PathBuf> = fs::read_dir(root)
             .map_err(|e| ProfileError::Read(root.into(), e))?
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -75,7 +78,13 @@ impl SystemProfiles {
         manifests.sort();
         for manifest in manifests {
             let vendor = manifest.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-            let Ok(v) = read_json(&manifest) else { continue };
+            let v = match read_json(&manifest) {
+                Ok(v) => v,
+                Err(e) => {
+                    skipped.push(e.to_string());
+                    continue;
+                }
+            };
             for kind in [Kind::Machine, Kind::Process, Kind::Filament] {
                 let Some(list) = v.get(kind.list_key()).and_then(Value::as_array) else { continue };
                 for item in list {
@@ -89,7 +98,7 @@ impl SystemProfiles {
                 }
             }
         }
-        Ok(Self { root: root.into(), index })
+        Ok(Self { root: root.into(), index, skipped })
     }
 
     /// Anzahl bekannter Profile (für Diagnose).
@@ -124,7 +133,17 @@ impl SystemProfiles {
         }
         let entry = self
             .find(kind, name, vendor)
-            .ok_or_else(|| ProfileError::Invalid(format!("Orca-Systemprofil „{name}“ nicht gefunden in {}", self.root.display())))?;
+            .ok_or_else(|| {
+                let mut msg = format!(
+                    "Orca-Systemprofil „{name}“ nicht gefunden in {} ({} Profile bekannt)",
+                    self.root.display(),
+                    self.index.len()
+                );
+                if !self.skipped.is_empty() {
+                    msg.push_str(&format!("; nicht lesbar: {}", self.skipped.join(" | ")));
+                }
+                ProfileError::Invalid(msg)
+            })?;
         let own = match read_json(&entry.path)? {
             Value::Object(m) => m,
             _ => return Err(ProfileError::Parse(entry.path.clone(), "kein JSON-Objekt".into())),

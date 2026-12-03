@@ -48,7 +48,12 @@ jobs:
           echo "ORCA=$PWD/squashfs-root/AppRun" >> "$GITHUB_ENV"
 
       - name: Resolver gegen echte Orca-Profile testen
-        run: NEXUS_ORCA_PROFILES="$PWD/squashfs-root/resources/profiles" cargo test --manifest-path src-tauri/Cargo.toml echte_orca_profile -- --nocapture
+        run: |
+          P="$PWD/squashfs-root/resources/profiles"
+          ls -la "$P" | head -20
+          ls -la "$P/Custom" | head; ls "$P/Custom/machine" | grep -i klipper | head
+          head -c 300 "$P/Custom.json"; echo
+          NEXUS_ORCA_PROFILES="$PWD/squashfs-root/resources/profiles" cargo test --manifest-path src-tauri/Cargo.toml echte_orca_profile -- --nocapture
 
       - name: Virtueller Bildschirm
         run: |
