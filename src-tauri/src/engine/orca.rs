@@ -21,7 +21,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{EngineError, SliceJob, SliceResult, SlicingEngine};
+use super::{EngineError, Progress, SliceJob, SliceResult, SlicingEngine};
 use crate::profile::OrcaProfilePaths;
 
 /// Umgebungsvariable, mit der sich der Orca-Pfad fest vorgeben lässt.
@@ -268,6 +268,86 @@ impl OrcaCli {
     }
 }
 
+/// Liest eine Fortschrittszeile von Orca (`--pipe`), z. B.
+/// `{"plate_index":1,"plate_count":1,"plate_percent":40,"total_percent":39,"message":"…"}`.
+pub fn parse_progress_line(line: &str) -> Option<Progress> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let prozent = v.get("total_percent").and_then(|p| p.as_f64())? as f32;
+    let (meldung, warnung) = match (v.get("warning").and_then(|m| m.as_str()), v.get("message").and_then(|m| m.as_str())) {
+        (Some(w), _) => (w.to_string(), true),
+        (None, Some(m)) => (m.to_string(), false),
+        _ => (String::new(), false),
+    };
+    Some(Progress { prozent: prozent.clamp(0.0, 100.0), meldung, warnung })
+}
+
+/// Benannte Pipe, über die Orca Fortschritt meldet (nur Unix).
+struct ProgressPipe {
+    path: PathBuf,
+    #[cfg(unix)]
+    file: fs::File,
+}
+
+const PIPE_END: &str = "__nexus_ende__";
+
+impl ProgressPipe {
+    #[cfg(unix)]
+    fn create(dir: &Path) -> Option<Self> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let path = dir.join(".orca-fortschritt");
+        let _ = fs::remove_file(&path);
+        let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: gültiger, nullterminierter Pfad; mkfifo verändert keinen Rust-Speicher.
+        if unsafe { libc::mkfifo(c.as_ptr(), 0o600) } != 0 {
+            return None;
+        }
+        // Lesen und Schreiben: blockiert nicht beim Öffnen, und Orca findet sofort einen Leser.
+        let file = fs::OpenOptions::new().read(true).write(true).open(&path).ok()?;
+        Some(Self { path, file })
+    }
+
+    #[cfg(not(unix))]
+    fn create(_dir: &Path) -> Option<Self> {
+        None
+    }
+
+    #[cfg(unix)]
+    fn read_until_done(&self, on_progress: &(dyn Fn(Progress) + Sync)) {
+        use std::io::{BufRead, BufReader};
+        let Ok(f) = self.file.try_clone() else { return };
+        for line in BufReader::new(f).lines() {
+            let Ok(line) = line else { break };
+            if line.trim() == PIPE_END {
+                break;
+            }
+            if let Some(p) = parse_progress_line(&line) {
+                on_progress(p);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn read_until_done(&self, _on_progress: &(dyn Fn(Progress) + Sync)) {}
+
+    /// Beendet den Lesefaden, nachdem Orca fertig ist.
+    fn finish(&self) {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            if let Ok(mut f) = self.file.try_clone() {
+                let _ = writeln!(f, "{PIPE_END}");
+            }
+        }
+    }
+}
+
+impl Drop for ProgressPipe {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 /// G-Code-Dateien `plate_N.gcode` im Ordner, nach Plattennummer sortiert.
 pub fn find_plate_gcodes(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut found: Vec<(u32, PathBuf)> = Vec::new();
@@ -289,7 +369,7 @@ impl SlicingEngine for OrcaCli {
         "OrcaSlicer (Kommandozeile)".into()
     }
 
-    fn slice(&self, job: &SliceJob) -> Result<SliceResult, EngineError> {
+    fn slice_with_progress(&self, job: &SliceJob, on_progress: &(dyn Fn(Progress) + Sync)) -> Result<SliceResult, EngineError> {
         if job.models.is_empty() {
             return Err(EngineError::NoModels);
         }
@@ -310,9 +390,24 @@ impl SlicingEngine for OrcaCli {
         }
         let generated = job.profiles.materialize(&job.output_dir.join("profile"))?;
         let installed = self.prepare(&generated)?;
-        let args = self.build_args(job, &installed);
+        let mut args = self.build_args(job, &installed);
 
-        let out = Command::new(&self.binary).args(&args).output()?;
+        let pipe = ProgressPipe::create(&job.output_dir);
+        if let Some(p) = &pipe {
+            args.splice(0..0, [OsString::from("--pipe"), p.path.clone().into_os_string()]);
+        }
+        let out = std::thread::scope(|scope| {
+            let reader = pipe.as_ref().map(|p| scope.spawn(|| p.read_until_done(on_progress)));
+            let out = Command::new(&self.binary).args(&args).output();
+            if let Some(p) = &pipe {
+                p.finish();
+            }
+            if let Some(r) = reader {
+                let _ = r.join();
+            }
+            out
+        })?;
+        drop(pipe);
         let mut log = format!(
             "$ {} {}\n",
             self.binary.display(),
@@ -442,6 +537,59 @@ mod tests {
         assert_eq!(inst.process, data.join("user/default/process/Mein_Prozess.json"));
         assert_eq!(inst.filaments[0], data.join("user/default/filament/f.json"));
         assert!(!data.join("user/default/machine/alt.json").exists(), "alte Profile entfernt");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn fortschrittszeilen() {
+        let p = parse_progress_line(r#"{"plate_index":1,"plate_count":1,"plate_percent":40,"total_percent":39,"message":"Generating perimeters"}"#).unwrap();
+        assert_eq!(p, Progress { prozent: 39.0, meldung: "Generating perimeters".into(), warnung: false });
+        let w = parse_progress_line(r#"{"total_percent":120,"warning":"Objekt schwebt"}"#).unwrap();
+        assert!(w.warnung);
+        assert_eq!(w.prozent, 100.0);
+        assert!(parse_progress_line("kein json").is_none());
+    }
+
+    /// Simuliert Orca mit einem Shell-Skript, das in die Pipe schreibt und G-Code anlegt.
+    #[cfg(unix)]
+    #[test]
+    fn fortschritt_ueber_pipe() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+        let base = tmp("pipe");
+        let fake = base.join("orca");
+        fs::write(
+            &fake,
+            "#!/bin/sh\n\
+             pipe=$2; out=''\n\
+             while [ $# -gt 0 ]; do [ \"$1\" = --outputdir ] && out=$2; shift; done\n\
+             echo '{\"total_percent\":10,\"message\":\"A\"}' > \"$pipe\"\n\
+             echo '{\"total_percent\":90,\"message\":\"B\"}' > \"$pipe\"\n\
+             echo G28 > \"$out/plate_1.gcode\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let sys = base.join("sys");
+        fs::create_dir_all(&sys).unwrap();
+        let model = base.join("w.stl");
+        fs::write(&model, "solid x\nendsolid x\n").unwrap();
+        let prof = base.join("p.json");
+        fs::write(&prof, r#"{"name":"P"}"#).unwrap();
+        let mut cli = OrcaCli::new(&fake);
+        cli.data_dir = base.join("daten");
+        cli.system_profiles = Some(sys);
+        let job = SliceJob {
+            models: vec![model],
+            profiles: ProfileSource::OrcaFiles { machine: prof.clone(), process: prof.clone(), filaments: vec![prof] },
+            output_dir: base.join("aus"),
+            arrange: false,
+            orient: false,
+        };
+        let seen = Mutex::new(Vec::new());
+        let r = cli.slice_with_progress(&job, &|p| seen.lock().unwrap().push(p.prozent)).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![10.0, 90.0]);
+        assert_eq!(r.gcode_files.len(), 1);
+        assert!(!base.join("aus/.orca-fortschritt").exists(), "Pipe aufgeräumt");
         fs::remove_dir_all(&base).unwrap();
     }
 

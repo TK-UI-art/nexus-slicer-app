@@ -8,6 +8,10 @@ Bedienung, Profilen und einer Klipper-bewussten Bewegungsplanung.
 
 - Phase 0: Grundgerüst, CI-Build für macOS (Apple Silicon).
 - Phase 1: OrcaSlicer-Anbindung über die Kommandozeile, eigenes Profilformat, `nexus-cli`.
+- Phase 2: Oberfläche im Design von Web-Slicer 2.0 – Profile wählen, STL/3MF laden (auch per Drag & Drop),
+  Modelle verschieben/drehen/skalieren/kopieren/anordnen, slicen mit Fortschritt, Layer-Vorschau, G-Code speichern.
+
+Profile liegen als TOML-Dateien im Profilordner (macOS: `~/Library/Application Support/Nexus Slicer/profile`).
 
 ## Profile
 
@@ -23,6 +27,10 @@ cd src-tauri && cargo build --release --bin nexus-cli
 target/release/nexus-cli slice --profil ../profiles/beispiel-klipper.toml --ausgabe aus ../tests/fixtures/wuerfel_20mm.stl
 # Slicen mit fertigen Orca-Profilen (z. B. aus der Orca-Oberfläche exportiert)
 target/release/nexus-cli slice --orca-profile maschine.json prozess.json filament.json --ausgabe aus modell.stl
+# Modelle an festen Positionen slicen (DATEI@X,Y[,DREHUNG[,SKALIERUNG]])
+target/release/nexus-cli platte --profil ../profiles/beispiel-klipper.toml --ausgabe aus ../tests/fixtures/wuerfel_20mm.stl@60,70
+# Druckzeit, Filament, Schichten und Umriss eines G-Codes
+target/release/nexus-cli gcode-info aus/plate_1.gcode
 # G-Code vergleichen (Zeitstempel und Profilnamen werden ignoriert)
 target/release/nexus-cli vergleich a.gcode b.gcode
 ```

@@ -108,6 +108,25 @@ jobs:
           echo "Zeilen: $(wc -l < $G)"
           grep -m3 -E "^; (estimated printing time|total layers count)" "$G" || true
 
+      - name: C) Platzierung auf der Platte (3MF, ohne Anordnen)
+        run: |
+          set -o pipefail
+          src-tauri/target/release/nexus-cli platte --profil profiles/beispiel-klipper.toml --orca "$ORCA" --ausgabe out/platte \
+            tests/fixtures/wuerfel_20mm.stl@60,70 tests/fixtures/wuerfel_20mm.stl@160,150,45 2>&1 | tee out/platte.log
+          src-tauri/target/release/nexus-cli gcode-info out/platte/plate_1.gcode | tee out/platte-info.json
+          python3 - <<'PY'
+          import json
+          i = json.load(open("out/platte-info.json"))
+          mn, mx = i["min"], i["max"]
+          print("Umriss der Bahnen:", mn, mx, "Schichten:", i["schichten"])
+          d = 10 * 2 ** 0.5  # halbe Diagonale des gedrehten Würfels
+          assert abs(mn[0] - 50) < 1.5 and abs(mn[1] - 60) < 1.5, "Würfel 1 liegt nicht bei (60, 70)"
+          assert abs(mx[0] - (160 + d)) < 1.5 and abs(mx[1] - (150 + d)) < 1.5, "Würfel 2 liegt nicht bei (160, 150)"
+          assert abs(mx[2] - 20) < 0.3, "Höhe stimmt nicht"
+          assert i["schichten"] >= 95, "zu wenige Schichten"
+          print("OK: Orca übernimmt die Platzierung aus der 3MF")
+          PY
+
       - name: Ergebnisse hochladen
         if: always()
         uses: actions/upload-artifact@v4

@@ -21,6 +21,9 @@ Befehle:
   slice --profil P.toml [--orca PFAD] [--ausgabe DIR] [--ohne-anordnen] MODELL...
   slice --orca-profile MASCHINE.json PROZESS.json FILAMENT.json [--orca PFAD] [--ausgabe DIR] MODELL...
   orca-json --profil P.toml --ausgabe DIR     Orca-Profile aus Nexus-Profil erzeugen
+  platte --profil P.toml [--orca PFAD] [--ausgabe DIR] DATEI@X,Y[,DREHUNG[,SKALIERUNG]]...
+                                              Modelle an festen Positionen slicen (ohne Anordnen)
+  gcode-info DATEI.gcode                      Druckzeit, Filament, Schichten, Umriss der Bahnen
   vergleich [--nur-befehle] A.gcode B.gcode   G-Code vergleichen (Exit 0 = gleich)
   finde-orca                                  Orca-Installation suchen
 ";
@@ -31,6 +34,8 @@ fn main() -> ExitCode {
         Some("slice") => cmd_slice(&args[1..]),
         Some("orca-json") => cmd_orca_json(&args[1..]),
         Some("vergleich") => cmd_vergleich(&args[1..]),
+        Some("platte") => cmd_platte(&args[1..]),
+        Some("gcode-info") => cmd_gcode_info(&args[1..]),
         Some("finde-orca") => OrcaCli::locate().map(|c| println!("{}", c.binary.display())).map(|_| ExitCode::SUCCESS).map_err(|e| e.to_string()),
         _ => {
             eprint!("{HILFE}");
@@ -139,4 +144,74 @@ fn cmd_vergleich(args: &[String]) -> Result<ExitCode, String> {
         println!("  A:{:>7}  {}\n  B:{:>7}  {}", d.line_a, d.a, d.line_b, d.b);
     }
     Ok(ExitCode::from(1))
+}
+
+fn cmd_platte(args: &[String]) -> Result<ExitCode, String> {
+    use nexus_slicer_lib::mesh::{self, Placement};
+    let mut profil: Option<PathBuf> = None;
+    let mut orca: Option<PathBuf> = None;
+    let mut ausgabe = PathBuf::from("nexus-ausgabe");
+    let mut teile: Vec<(PathBuf, Placement)> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--profil" => profil = Some(take_value(args, &mut i, "--profil")?.into()),
+            "--orca" => orca = Some(take_value(args, &mut i, "--orca")?.into()),
+            "--ausgabe" => ausgabe = take_value(args, &mut i, "--ausgabe")?.into(),
+            other if other.starts_with("--") => return Err(format!("Unbekannte Option {other}")),
+            teil => {
+                let (datei, lage) = teil.rsplit_once('@').ok_or_else(|| format!("{teil}: erwartet DATEI@X,Y"))?;
+                let w: Vec<f32> = lage.split(',').map(|v| v.parse().map_err(|_| format!("Ungültige Zahl in {lage}"))).collect::<Result<_, _>>()?;
+                if w.len() < 2 {
+                    return Err(format!("{teil}: mindestens X und Y angeben"));
+                }
+                teile.push((
+                    datei.into(),
+                    Placement { x: w[0], y: w[1], drehung: w.get(2).copied().unwrap_or(0.0), skalierung: w.get(3).copied().unwrap_or(1.0) },
+                ));
+            }
+        }
+        i += 1;
+    }
+    let profil = profil.ok_or("--profil angeben")?;
+    if teile.is_empty() {
+        return Err("Mindestens ein Modell angeben".into());
+    }
+    let meshes: Vec<(String, mesh::Mesh, Placement)> = teile
+        .iter()
+        .map(|(d, p)| {
+            let m = mesh::load(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            Ok((d.file_stem().unwrap_or_default().to_string_lossy().into_owned(), m, *p))
+        })
+        .collect::<Result<_, String>>()?;
+    std::fs::create_dir_all(&ausgabe).map_err(|e| e.to_string())?;
+    let platte = ausgabe.join("platte.3mf");
+    let items: Vec<(&str, &mesh::Mesh, Placement)> = meshes.iter().map(|(n, m, p)| (n.as_str(), m, *p)).collect();
+    mesh::write_plate_3mf(&platte, &items).map_err(|e| e.to_string())?;
+    let cli = match orca {
+        Some(p) => OrcaCli::new(p),
+        None => OrcaCli::locate().map_err(|e| e.to_string())?,
+    };
+    let job = SliceJob {
+        models: vec![platte],
+        profiles: ProfileSource::Nexus(NexusProfile::load(&profil).map_err(|e| e.to_string())?),
+        output_dir: ausgabe,
+        arrange: false,
+        orient: false,
+    };
+    let r = cli
+        .slice_with_progress(&job, &|p| eprintln!("{:>3.0} % {}", p.prozent, p.meldung))
+        .map_err(|e| e.to_string())?;
+    for g in &r.gcode_files {
+        println!("{}", g.display());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_gcode_info(args: &[String]) -> Result<ExitCode, String> {
+    let [datei] = args else { return Err("Genau eine G-Code-Datei angeben".into()) };
+    let text = std::fs::read_to_string(datei).map_err(|e| format!("{datei}: {e}"))?;
+    let p = nexus_slicer_lib::gcode_preview::parse(&text);
+    println!("{}", serde_json::to_string_pretty(&p.info).map_err(|e| e.to_string())?);
+    Ok(ExitCode::SUCCESS)
 }

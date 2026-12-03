@@ -7,11 +7,93 @@
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
-    <main class="leer">
-      <h1>Nexus Slicer</h1>
-      <p>Phase 1 – OrcaSlicer-Anbindung</p>
-      <p class="version" id="version"></p>
-      <p class="engine" id="engine">OrcaSlicer: wird gesucht …</p>
+    <aside id="side">
+      <section class="card open" id="k1">
+        <button class="hd" aria-expanded="true"><b class="n">1</b><span class="t" id="k1t">Drucker</span><span class="ck" aria-hidden="true">✓</span></button>
+        <div class="bd">
+          <div class="tiles" id="profile" role="group" aria-label="Druckerprofile"></div>
+          <div class="engine" id="engine"><i></i><span>OrcaSlicer wird gesucht …</span></div>
+        </div>
+      </section>
+
+      <section class="card" id="k2">
+        <button class="hd" aria-expanded="false"><b class="n">2</b><span class="t" id="k2t">Modell</span><small id="k2n"></small><span class="ck" aria-hidden="true">✓</span></button>
+        <div class="bd">
+          <div class="tiles" id="modelle" role="group" aria-label="Modelle auf der Platte"></div>
+          <p class="hint">STL- oder 3MF-Dateien auch einfach auf die Platte ziehen.</p>
+        </div>
+      </section>
+
+      <section class="card" id="k3">
+        <button class="hd" aria-expanded="false"><b class="n">3</b><span class="t">Druckeinstellungen</span><span class="ck" aria-hidden="true">✓</span></button>
+        <div class="bd">
+          <div class="kv" id="werte"></div>
+          <p class="hint" id="werteHinweis"></p>
+        </div>
+      </section>
+
+      <section class="card sum" id="ergebnis" hidden>
+        <div class="sok"><svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><circle cx="10" cy="10" r="9" fill="currentColor"/><path d="M6 10.2l2.7 2.7L14 7.6" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Platte geslicet</span></div>
+        <div class="kv" id="stats"></div>
+      </section>
+
+      <button class="subgo" id="speichern" hidden>G-Code speichern …</button>
+      <button class="go" id="go">Platte slicen</button>
+    </aside>
+
+    <main>
+      <div class="stage" id="stage">
+        <canvas id="cv"></canvas>
+
+        <div class="seg" role="tablist">
+          <button id="tVor" class="on" role="tab" aria-selected="true">Vorbereiten</button>
+          <button id="tVorschau" role="tab" aria-selected="false" disabled title="Erst slicen">Vorschau</button>
+        </div>
+
+        <button class="round" id="themeBtn" aria-haspopup="menu" aria-expanded="false" aria-label="Darstellung">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </button>
+        <div class="menu" id="themeMenu" role="menu" hidden>
+          <div class="mh">Darstellung</div>
+          <button role="menuitemradio" data-th="system" aria-checked="true">System</button>
+          <button role="menuitemradio" data-th="light" aria-checked="false">Hell</button>
+          <button role="menuitemradio" data-th="dark" aria-checked="false">Dunkel</button>
+          <div class="mh" id="version"></div>
+        </div>
+
+        <div class="pill" id="lbl"></div>
+        <div id="status"></div>
+
+        <div class="empty0" id="leer">
+          <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>
+          <span>STL- oder 3MF-Datei hierher ziehen<br>oder unter <b>2 Modell</b> hinzufügen</span>
+        </div>
+
+        <!-- Vorbereiten: Werkzeuge für das gewählte Modell -->
+        <div class="epop" id="epop" hidden>
+          <b id="eName"></b>
+          <label>X <input type="number" id="eX" step="1"> mm</label>
+          <label>Y <input type="number" id="eY" step="1"> mm</label>
+          <label>Drehung <input type="number" id="eR" step="15"> °</label>
+          <label>Größe <input type="number" id="eS" step="5" min="1"> %</label>
+          <span class="warn" id="eWarn"></span>
+        </div>
+        <div class="etb" id="etb" role="toolbar" aria-label="Platte bearbeiten">
+          <button id="bAdd" title="Modell hinzufügen"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M10 4v12M4 10h12"/></svg></button>
+          <i></i>
+          <button id="bRotL" title="Um 90° nach links drehen"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10a6 6 0 1 0 1.8-4.3"/><path d="M5 2.5V6h3.5"/></svg></button>
+          <button id="bRotR" title="Um 90° nach rechts drehen"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M16 10a6 6 0 1 1-1.8-4.3"/><path d="M15 2.5V6h-3.5"/></svg></button>
+          <button id="bDup" title="Kopie anlegen"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="7" width="10" height="10" rx="1.5"/><path d="M7 7V4.5A1.5 1.5 0 0 1 8.5 3h7A1.5 1.5 0 0 1 17 4.5v7a1.5 1.5 0 0 1-1.5 1.5H13"/></svg></button>
+          <button id="bArr" title="Alle anordnen"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><rect x="3" y="3" width="14" height="5" rx="1"/><rect x="3" y="10" width="6" height="7" rx="1"/><rect x="11" y="10" width="6" height="7" rx="1"/></svg></button>
+          <i></i>
+          <button id="bDel" title="Entfernen (Entf)"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M5 5l10 10M15 5 5 15"/></svg></button>
+        </div>
+
+        <!-- Vorschau -->
+        <div class="layer" id="lw" hidden><input id="ls" type="range" min="0" max="0" value="0" aria-label="Schicht"></div>
+        <div class="hw" id="hw" hidden><input id="hs" type="range" min="0" max="1000" value="1000" aria-label="Fortschritt innerhalb der Schicht"></div>
+        <div class="leg" id="leg" hidden></div>
+      </div>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

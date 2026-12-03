@@ -52,10 +52,27 @@ pub enum EngineError {
     NoOutput(String),
 }
 
+/// Zwischenstand eines laufenden Slice-Vorgangs.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Progress {
+    /// Gesamtfortschritt 0–100.
+    pub prozent: f32,
+    /// Meldung der Engine (z. B. „Generating perimeters“).
+    pub meldung: String,
+    /// Warnung statt normaler Meldung.
+    pub warnung: bool,
+}
+
 /// Gemeinsame Schnittstelle aller Slicing-Engines.
 pub trait SlicingEngine {
     /// Anzeigename, z. B. „OrcaSlicer (CLI)“.
     fn name(&self) -> String;
-    /// Führt einen Slice-Auftrag aus und blockiert bis zum Ende.
-    fn slice(&self, job: &SliceJob) -> Result<SliceResult, EngineError>;
+
+    /// Führt einen Slice-Auftrag aus, meldet Zwischenstände und blockiert bis zum Ende.
+    fn slice_with_progress(&self, job: &SliceJob, on_progress: &(dyn Fn(Progress) + Sync)) -> Result<SliceResult, EngineError>;
+
+    /// Führt einen Slice-Auftrag ohne Fortschrittsmeldungen aus.
+    fn slice(&self, job: &SliceJob) -> Result<SliceResult, EngineError> {
+        self.slice_with_progress(job, &|_| {})
+    }
 }
