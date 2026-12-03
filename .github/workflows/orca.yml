@@ -47,28 +47,28 @@ jobs:
           ./orca.AppImage --appimage-extract > /dev/null
           echo "ORCA=$PWD/squashfs-root/AppRun" >> "$GITHUB_ENV"
 
+      - name: Resolver gegen echte Orca-Profile testen
+        run: NEXUS_ORCA_PROFILES="$PWD/squashfs-root/resources/profiles" cargo test --manifest-path src-tauri/Cargo.toml echte_orca_profile -- --nocapture
+
       - name: Virtueller Bildschirm
         run: |
           Xvfb :99 -screen 0 1280x1024x24 &
           echo "DISPLAY=:99" >> "$GITHUB_ENV"
 
       - name: Orca-Profile aus Nexus-Profil erzeugen
-        run: src-tauri/target/release/nexus-cli orca-json --profil profiles/beispiel-klipper.toml --ausgabe out/profile
+        run: |
+          src-tauri/target/release/nexus-cli orca-json --profil profiles/beispiel-klipper.toml --ausgabe out/profile --orca "$ORCA"
+          grep -L '"inherits"' out/profile/*.json
 
       - name: A) Orca direkt aufrufen
         run: |
           set -o pipefail
           D="$PWD/orca-daten"
-          mkdir -p out/direkt "$D/user/default/machine" "$D/user/default/process" "$D/user/default/filament"
-          # Wie nach dem ersten Start der Orca-Oberfläche: system/ = mitgelieferte Profile,
-          # eigene Profile als Benutzerprofile im Datenordner.
+          mkdir -p out/direkt "$D"
           ln -sfn "$PWD/squashfs-root/resources/profiles" "$D/system"
-          cp out/profile/maschine.json "$D/user/default/machine/"
-          cp out/profile/prozess.json  "$D/user/default/process/"
-          cp out/profile/filament.json "$D/user/default/filament/"
           "$ORCA" --datadir "$D" \
-            --load-settings "$D/user/default/machine/maschine.json;$D/user/default/process/prozess.json" \
-            --load-filaments "$D/user/default/filament/filament.json" \
+            --load-settings "$PWD/out/profile/maschine.json;$PWD/out/profile/prozess.json" \
+            --load-filaments "$PWD/out/profile/filament.json" \
             --arrange 1 --slice 0 \
             --outputdir "$PWD/out/direkt" \
             "$PWD/tests/fixtures/wuerfel_20mm.stl" 2>&1 | tee out/direkt.log

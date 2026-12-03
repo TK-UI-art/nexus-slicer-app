@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::{EngineError, SliceJob, SliceResult, SlicingEngine};
-use crate::profile::OrcaProfilePaths;
+use crate::profile::resolve::SystemProfiles;
+use crate::profile::{OrcaProfilePaths, ProfileSource};
 
 /// Umgebungsvariable, mit der sich der Orca-Pfad fest vorgeben lässt.
 pub const ORCA_PATH_ENV: &str = "NEXUS_ORCA_PATH";
@@ -214,15 +215,23 @@ impl OrcaCli {
         })
     }
 
-    /// Bereitet den Datenordner vor und gibt die installierten Profilpfade zurück.
-    pub fn prepare(&self, profiles: &OrcaProfilePaths) -> Result<OrcaProfilePaths, EngineError> {
-        let source = match &self.system_profiles {
-            Some(s) => s.clone(),
+    /// Ordner mit den Orca-Systemprofilen, die für diesen Lauf gelten.
+    pub fn system_source(&self) -> Result<PathBuf, EngineError> {
+        match &self.system_profiles {
+            Some(s) => Ok(s.clone()),
             None => choose_system_source(&self.binary)
-                .ok_or_else(|| EngineError::NotFound(format!("Orca-Systemprofile zu {}", self.binary.display())))?,
-        };
+                .ok_or_else(|| EngineError::NotFound(format!("Orca-Systemprofile zu {}", self.binary.display()))),
+        }
+    }
+
+    /// Erzeugt vollständig aufgelöste Profile in `work_dir`, richtet den
+    /// Datenordner ein und gibt die Pfade zurück, die an Orca gehen.
+    pub fn prepare(&self, profiles: &ProfileSource, work_dir: &Path) -> Result<OrcaProfilePaths, EngineError> {
+        let source = self.system_source()?;
+        let system = SystemProfiles::load(&source)?;
+        let generated = profiles.materialize(work_dir, Some(&system))?;
         link_system_profiles(&self.data_dir, &source)?;
-        install_user_presets(&self.data_dir, profiles)
+        install_user_presets(&self.data_dir, &generated)
     }
 
     /// Baut die Argumentliste für Orca. Reine Funktion, damit sie testbar ist.
@@ -301,8 +310,7 @@ impl SlicingEngine for OrcaCli {
         for old in find_plate_gcodes(&job.output_dir)? {
             fs::remove_file(old)?;
         }
-        let generated = job.profiles.materialize(&job.output_dir.join("profile"))?;
-        let installed = self.prepare(&generated)?;
+        let installed = self.prepare(&job.profiles, &job.output_dir.join("profile"))?;
         let args = self.build_args(job, &installed);
 
         let out = Command::new(&self.binary).args(&args).output()?;
