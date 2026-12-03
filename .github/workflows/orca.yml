@@ -57,12 +57,18 @@ jobs:
 
       - name: A) Orca direkt aufrufen
         run: |
-          mkdir -p out/direkt orca-daten
-          # Wie nach dem ersten Start der Orca-Oberfläche: system/ = mitgelieferte Profile
-          ln -sfn "$PWD/squashfs-root/resources/profiles" orca-daten/system
-          "$ORCA" --datadir "$PWD/orca-daten" \
-            --load-settings "$PWD/out/profile/maschine.json;$PWD/out/profile/prozess.json" \
-            --load-filaments "$PWD/out/profile/filament.json" \
+          set -o pipefail
+          D="$PWD/orca-daten"
+          mkdir -p out/direkt "$D/user/default/machine" "$D/user/default/process" "$D/user/default/filament"
+          # Wie nach dem ersten Start der Orca-Oberfläche: system/ = mitgelieferte Profile,
+          # eigene Profile als Benutzerprofile im Datenordner.
+          ln -sfn "$PWD/squashfs-root/resources/profiles" "$D/system"
+          cp out/profile/maschine.json "$D/user/default/machine/"
+          cp out/profile/prozess.json  "$D/user/default/process/"
+          cp out/profile/filament.json "$D/user/default/filament/"
+          "$ORCA" --datadir "$D" \
+            --load-settings "$D/user/default/machine/maschine.json;$D/user/default/process/prozess.json" \
+            --load-filaments "$D/user/default/filament/filament.json" \
             --arrange 1 --slice 0 \
             --outputdir "$PWD/out/direkt" \
             "$PWD/tests/fixtures/wuerfel_20mm.stl" 2>&1 | tee out/direkt.log
@@ -71,6 +77,7 @@ jobs:
 
       - name: B) Über nexus-cli slicen
         run: |
+          set -o pipefail
           src-tauri/target/release/nexus-cli slice \
             --profil profiles/beispiel-klipper.toml \
             --orca "$ORCA" \
