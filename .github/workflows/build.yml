@@ -53,10 +53,17 @@ jobs:
       - name: App bauen
         run: npm run tauri build -- --target ${{ matrix.target }}
 
+      # Zip statt DMG: hdiutil scheitert auf CI-Rechnern oft mit „Resource busy“.
+      # ditto erhält Signatur und Dateirechte der App.
+      - name: App packen
+        run: |
+          cd "src-tauri/target/${{ matrix.target }}/release/bundle/macos"
+          ditto -c -k --sequesterRsrc --keepParent "Nexus Slicer.app" "$GITHUB_WORKSPACE/Nexus-Slicer-macOS.zip"
+          codesign --verify --deep --verbose=2 "Nexus Slicer.app"
+
       - name: Build-Ergebnis hochladen
         uses: actions/upload-artifact@v4
         with:
           name: nexus-slicer-${{ matrix.target }}${{ matrix.suffix }}
-          path: |
-            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          path: Nexus-Slicer-macOS.zip
           if-no-files-found: error
