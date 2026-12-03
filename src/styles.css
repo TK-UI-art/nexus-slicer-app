@@ -43,6 +43,9 @@ aside {
   scrollbar-width: thin; scrollbar-color: var(--sb) transparent;
 }
 aside > * { pointer-events: auto; }
+/* `all: unset` würde pointer-events auf „erben“ (= none von aside) zurücksetzen;
+   die Knöpfe direkt in der Seitenleiste müssen klickbar bleiben. */
+aside > .go, aside > .subgo { pointer-events: auto; }
 .card { background: var(--card); border-radius: 26px; box-shadow: 0 0 0 1px var(--line), 0 2px 6px rgba(0,0,0,.2); overflow: hidden; flex-shrink: 0; }
 .card.open { box-shadow: 0 0 0 1px var(--line), 0 6px 18px rgba(0,0,0,.16); }
 .hd {
