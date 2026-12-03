@@ -12,7 +12,6 @@ use std::process::ExitCode;
 use nexus_slicer_lib::engine::orca::OrcaCli;
 use nexus_slicer_lib::engine::{SliceJob, SlicingEngine};
 use nexus_slicer_lib::gcode_compare::{compare, CompareMode};
-use nexus_slicer_lib::profile::resolve::SystemProfiles;
 use nexus_slicer_lib::profile::{NexusProfile, ProfileSource};
 
 const HILFE: &str = "\
@@ -21,9 +20,7 @@ nexus-cli – Nexus Slicer ohne Oberfläche
 Befehle:
   slice --profil P.toml [--orca PFAD] [--ausgabe DIR] [--ohne-anordnen] MODELL...
   slice --orca-profile MASCHINE.json PROZESS.json FILAMENT.json [--orca PFAD] [--ausgabe DIR] MODELL...
-  orca-json --profil P.toml --ausgabe DIR [--system PROFILORDNER | --orca PFAD]
-                                              Orca-Profile aus Nexus-Profil erzeugen
-                                              (mit Systemprofilen vollständig aufgelöst)
+  orca-json --profil P.toml --ausgabe DIR     Orca-Profile aus Nexus-Profil erzeugen
   vergleich [--nur-befehle] A.gcode B.gcode   G-Code vergleichen (Exit 0 = gleich)
   finde-orca                                  Orca-Installation suchen
 ";
@@ -104,15 +101,11 @@ fn cmd_slice(args: &[String]) -> Result<ExitCode, String> {
 fn cmd_orca_json(args: &[String]) -> Result<ExitCode, String> {
     let mut profil = None;
     let mut ausgabe = None;
-    let mut system: Option<PathBuf> = None;
-    let mut orca: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--profil" => profil = Some(PathBuf::from(take_value(args, &mut i, "--profil")?)),
             "--ausgabe" => ausgabe = Some(PathBuf::from(take_value(args, &mut i, "--ausgabe")?)),
-            "--system" => system = Some(PathBuf::from(take_value(args, &mut i, "--system")?)),
-            "--orca" => orca = Some(PathBuf::from(take_value(args, &mut i, "--orca")?)),
             o => return Err(format!("Unbekannte Option {o}")),
         }
         i += 1;
@@ -121,14 +114,7 @@ fn cmd_orca_json(args: &[String]) -> Result<ExitCode, String> {
         return Err("--profil und --ausgabe angeben".into());
     };
     let p = NexusProfile::load(&profil).map_err(|e| e.to_string())?;
-    if let Some(o) = orca {
-        system = Some(OrcaCli::new(o).system_source().map_err(|e| e.to_string())?);
-    }
-    let sys = match &system {
-        Some(dir) => Some(SystemProfiles::load(dir).map_err(|e| e.to_string())?),
-        None => None,
-    };
-    let paths = ProfileSource::Nexus(p).materialize(&ausgabe, sys.as_ref()).map_err(|e| e.to_string())?;
+    let paths = p.write_orca_files(&ausgabe).map_err(|e| e.to_string())?;
     println!("{}\n{}\n{}", paths.machine.display(), paths.process.display(), paths.filaments[0].display());
     Ok(ExitCode::SUCCESS)
 }

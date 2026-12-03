@@ -47,14 +47,6 @@ jobs:
           ./orca.AppImage --appimage-extract > /dev/null
           echo "ORCA=$PWD/squashfs-root/AppRun" >> "$GITHUB_ENV"
 
-      - name: Resolver gegen echte Orca-Profile testen
-        run: |
-          P="$PWD/squashfs-root/resources/profiles"
-          ls -la "$P" | head -20
-          ls -la "$P/Custom" | head; ls "$P/Custom/machine" | grep -i klipper | head
-          head -c 300 "$P/Custom.json"; echo
-          NEXUS_ORCA_PROFILES="$PWD/squashfs-root/resources/profiles" cargo test --manifest-path src-tauri/Cargo.toml echte_orca_profile -- --nocapture
-
       - name: Virtueller Bildschirm
         run: |
           Xvfb :99 -screen 0 1280x1024x24 &
@@ -62,18 +54,23 @@ jobs:
 
       - name: Orca-Profile aus Nexus-Profil erzeugen
         run: |
-          src-tauri/target/release/nexus-cli orca-json --profil profiles/beispiel-klipper.toml --ausgabe out/profile --orca "$ORCA"
-          grep -L '"inherits"' out/profile/*.json
+          src-tauri/target/release/nexus-cli orca-json --profil profiles/beispiel-klipper.toml --ausgabe out/profile
+          cat out/profile/maschine.json
 
       - name: A) Orca direkt aufrufen
         run: |
           set -o pipefail
           D="$PWD/orca-daten"
-          mkdir -p out/direkt "$D"
+          U="$D/user/default"
+          mkdir -p out/direkt "$U/machine" "$U/process" "$U/filament"
+          # system/ = mitgelieferte Profile; eigene Profile als Benutzerprofile im Datenordner
           ln -sfn "$PWD/squashfs-root/resources/profiles" "$D/system"
+          cp out/profile/maschine.json "$U/machine/Beispiel Klipper – Maschine.json"
+          cp out/profile/prozess.json  "$U/process/Beispiel Klipper – Prozess.json"
+          cp out/profile/filament.json "$U/filament/Beispiel Klipper – Filament.json"
           "$ORCA" --datadir "$D" \
-            --load-settings "$PWD/out/profile/maschine.json;$PWD/out/profile/prozess.json" \
-            --load-filaments "$PWD/out/profile/filament.json" \
+            --load-settings "$U/machine/Beispiel Klipper – Maschine.json;$U/process/Beispiel Klipper – Prozess.json" \
+            --load-filaments "$U/filament/Beispiel Klipper – Filament.json" \
             --arrange 1 --slice 0 \
             --outputdir "$PWD/out/direkt" \
             "$PWD/tests/fixtures/wuerfel_20mm.stl" 2>&1 | tee out/direkt.log

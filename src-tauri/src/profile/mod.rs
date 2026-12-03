@@ -6,8 +6,6 @@
 //! die Werte, die abweichen. Alternativ lassen sich fertige Orca-JSON-Dateien
 //! unverändert durchreichen (z. B. aus der Orca-Oberfläche exportiert).
 
-pub mod resolve;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -15,7 +13,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use resolve::{Kind, SystemProfiles};
+/// Versionsfeld für erzeugte Profile. Orca verwirft Benutzerprofile ohne
+/// gültige Version stillschweigend („invalid version“).
+pub const PRESET_VERSION: &str = "2.0.0.0";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
@@ -51,45 +51,17 @@ pub struct OrcaProfilePaths {
 }
 
 impl ProfileSource {
-    /// Schreibt die Orca-Profile des Auftrags nach `work_dir` und gibt ihre Pfade zurück.
-    ///
-    /// Mit `system` wird die Vererbung vollständig aufgelöst (empfohlen: Orca muss
-    /// dann nichts nachschlagen). Ohne `system` bleiben `inherits`-Verweise stehen.
-    pub fn materialize(&self, work_dir: &Path, system: Option<&SystemProfiles>) -> Result<OrcaProfilePaths, ProfileError> {
-        fs::create_dir_all(work_dir)?;
-        let (machine, process, filaments): (Value, Value, Vec<Value>) = match self {
-            ProfileSource::OrcaFiles { machine, process, filaments } => {
-                let load = |p: &PathBuf| -> Result<Value, ProfileError> {
-                    let text = fs::read_to_string(p).map_err(|e| ProfileError::Read(p.clone(), e))?;
-                    serde_json::from_str(&text).map_err(|e| ProfileError::Parse(p.clone(), e.to_string()))
-                };
-                (load(machine)?, load(process)?, filaments.iter().map(load).collect::<Result<_, _>>()?)
-            }
-            ProfileSource::Nexus(p) => (p.machine_json()?, p.process_json()?, vec![p.filament_json()?]),
-        };
-        let finish = |v: Value, kind: Kind| -> Result<Value, ProfileError> {
-            match (system, v) {
-                (Some(sys), Value::Object(m)) => Ok(Value::Object(sys.flatten(kind, &m)?)),
-                (_, v) => Ok(v),
-            }
-        };
-        let write = |file: String, v: Value| -> Result<PathBuf, ProfileError> {
-            let path = work_dir.join(file);
-            fs::write(&path, serde_json::to_string_pretty(&v).expect("JSON serialisierbar"))?;
-            Ok(path)
-        };
-        Ok(OrcaProfilePaths {
-            machine: write("maschine.json".into(), finish(machine, Kind::Machine)?)?,
-            process: write("prozess.json".into(), finish(process, Kind::Process)?)?,
-            filaments: filaments
-                .into_iter()
-                .enumerate()
-                .map(|(i, f)| {
-                    let name = if i == 0 { "filament.json".to_string() } else { format!("filament_{}.json", i + 1) };
-                    write(name, finish(f, Kind::Filament)?)
-                })
-                .collect::<Result<_, _>>()?,
-        })
+    /// Stellt sicher, dass Orca-JSON-Dateien auf der Platte liegen, und gibt ihre Pfade zurück.
+    /// Nexus-Profile werden dafür nach `work_dir` geschrieben; fertige Orca-Dateien bleiben, wo sie sind.
+    pub fn materialize(&self, work_dir: &Path) -> Result<OrcaProfilePaths, ProfileError> {
+        match self {
+            ProfileSource::OrcaFiles { machine, process, filaments } => Ok(OrcaProfilePaths {
+                machine: machine.clone(),
+                process: process.clone(),
+                filaments: filaments.clone(),
+            }),
+            ProfileSource::Nexus(p) => p.write_orca_files(work_dir),
+        }
     }
 }
 
@@ -173,6 +145,7 @@ fn header(kind: &str, name: &str, basis: &str) -> Map<String, Value> {
     put(&mut m, "inherits", json!(basis));
     put(&mut m, "from", json!("User"));
     put(&mut m, "instantiation", json!("true"));
+    put(&mut m, "version", json!(PRESET_VERSION));
     m
 }
 
@@ -274,6 +247,7 @@ mod tests {
         let j = p.machine_json().unwrap();
         assert_eq!(j["type"], "machine");
         assert_eq!(j["from"], "User");
+        assert_eq!(j["version"], PRESET_VERSION, "ohne Version verwirft Orca das Profil");
         assert_eq!(j["inherits"], "MyKlipper 0.4 nozzle");
         assert_eq!(j["printable_area"], json!(["0x0", "235x0", "235x235", "0x235"]));
         assert_eq!(j["nozzle_diameter"], json!(["0.4"]));

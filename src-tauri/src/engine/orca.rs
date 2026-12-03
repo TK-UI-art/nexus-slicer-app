@@ -5,8 +5,10 @@
 //!
 //! ## Datenordner
 //! Die Orca-Kommandozeile löst `inherits` nur für Profile auf, die in ihrem
-//! Datenordner liegen (`user/default/{machine,process,filament}`). Nexus nutzt
-//! deshalb einen eigenen Datenordner (`--datadir`):
+//! Datenordner liegen (`user/default/{machine,process,filament}`, mit gültigem
+//! `version`-Feld). Orca übernimmt dabei die Vererbung selbst, inklusive der
+//! Sonderfälle für Extruder-Varianten. Nexus nutzt einen eigenen Datenordner
+//! (`--datadir`):
 //! - `system/` zeigt auf die Systemprofile der Orca-Oberfläche des Nutzers
 //!   (gleicher Stand wie dort → gleicher G-Code) oder, falls Orca nie mit
 //!   Oberfläche lief, auf die mit Orca ausgelieferten Profile;
@@ -20,8 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::{EngineError, SliceJob, SliceResult, SlicingEngine};
-use crate::profile::resolve::SystemProfiles;
-use crate::profile::{OrcaProfilePaths, ProfileSource};
+use crate::profile::OrcaProfilePaths;
 
 /// Umgebungsvariable, mit der sich der Orca-Pfad fest vorgeben lässt.
 pub const ORCA_PATH_ENV: &str = "NEXUS_ORCA_PATH";
@@ -224,14 +225,11 @@ impl OrcaCli {
         }
     }
 
-    /// Erzeugt vollständig aufgelöste Profile in `work_dir`, richtet den
-    /// Datenordner ein und gibt die Pfade zurück, die an Orca gehen.
-    pub fn prepare(&self, profiles: &ProfileSource, work_dir: &Path) -> Result<OrcaProfilePaths, EngineError> {
-        let source = self.system_source()?;
-        let system = SystemProfiles::load(&source)?;
-        let generated = profiles.materialize(work_dir, Some(&system))?;
-        link_system_profiles(&self.data_dir, &source)?;
-        install_user_presets(&self.data_dir, &generated)
+    /// Richtet den Datenordner ein (Systemprofile + Auftragsprofile) und gibt
+    /// die Pfade der installierten Profile zurück, die an Orca gehen.
+    pub fn prepare(&self, profiles: &OrcaProfilePaths) -> Result<OrcaProfilePaths, EngineError> {
+        link_system_profiles(&self.data_dir, &self.system_source()?)?;
+        install_user_presets(&self.data_dir, profiles)
     }
 
     /// Baut die Argumentliste für Orca. Reine Funktion, damit sie testbar ist.
@@ -310,7 +308,8 @@ impl SlicingEngine for OrcaCli {
         for old in find_plate_gcodes(&job.output_dir)? {
             fs::remove_file(old)?;
         }
-        let installed = self.prepare(&job.profiles, &job.output_dir.join("profile"))?;
+        let generated = job.profiles.materialize(&job.output_dir.join("profile"))?;
+        let installed = self.prepare(&generated)?;
         let args = self.build_args(job, &installed);
 
         let out = Command::new(&self.binary).args(&args).output()?;
