@@ -252,9 +252,9 @@ impl OrcaCli {
             a.push("--load-filaments".into());
             a.push(join(&f));
         }
-        if job.arrange {
-            a.extend(["--arrange".into(), "1".into()]);
-        }
+        // Immer ausdrücklich: Ohne `--arrange 0` ordnet Orca Fremd-3MF-Dateien selbst an
+        // und verwirft die Positionen der Platte.
+        a.extend(["--arrange".into(), if job.arrange { "1" } else { "0" }.into()]);
         if job.orient {
             a.extend(["--orient".into(), "1".into()]);
         }
@@ -478,6 +478,17 @@ mod tests {
         let cli = OrcaCli::new("/bin/orca");
         let p = OrcaProfilePaths { machine: "/m".into(), process: "/p".into(), filaments: vec![] };
         assert!(!cli.build_args(&job(), &p).iter().any(|a| a == "--load-filaments"));
+    }
+
+    #[test]
+    fn ohne_anordnen_wird_arrange_0_uebergeben() {
+        let cli = OrcaCli::new("/bin/orca");
+        let p = OrcaProfilePaths { machine: "/m".into(), process: "/p".into(), filaments: vec![] };
+        let mut j = job();
+        j.arrange = false;
+        let args: Vec<String> = cli.build_args(&j, &p).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let i = args.iter().position(|a| a == "--arrange").expect("--arrange fehlt");
+        assert_eq!(args[i + 1], "0");
     }
 
     #[test]
