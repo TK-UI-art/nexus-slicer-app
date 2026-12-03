@@ -9,6 +9,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Neuer Push bricht ältere, noch laufende/wartende Läufe ab.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   orca-linux:
     name: Würfel mit OrcaSlicer (Linux)
