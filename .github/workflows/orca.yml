@@ -57,14 +57,17 @@ jobs:
 
       - name: A) Orca direkt aufrufen
         run: |
-          mkdir -p out/direkt
-          "$ORCA" \
+          mkdir -p out/direkt orca-daten
+          # Wie nach dem ersten Start der Orca-Oberfläche: system/ = mitgelieferte Profile
+          ln -sfn "$PWD/squashfs-root/resources/profiles" orca-daten/system
+          "$ORCA" --datadir "$PWD/orca-daten" \
             --load-settings "$PWD/out/profile/maschine.json;$PWD/out/profile/prozess.json" \
             --load-filaments "$PWD/out/profile/filament.json" \
             --arrange 1 --slice 0 \
             --outputdir "$PWD/out/direkt" \
             "$PWD/tests/fixtures/wuerfel_20mm.stl" 2>&1 | tee out/direkt.log
           ls -la out/direkt
+          test -f out/direkt/plate_1.gcode
 
       - name: B) Über nexus-cli slicen
         run: |
@@ -73,6 +76,7 @@ jobs:
             --orca "$ORCA" \
             --ausgabe out/nexus \
             tests/fixtures/wuerfel_20mm.stl 2>&1 | tee out/nexus.log
+          test -f out/nexus/plate_1.gcode
 
       - name: G-Code vergleichen (muss identisch sein)
         run: src-tauri/target/release/nexus-cli vergleich out/direkt/plate_1.gcode out/nexus/plate_1.gcode

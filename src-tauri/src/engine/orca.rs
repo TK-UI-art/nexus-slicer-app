@@ -47,9 +47,76 @@ pub fn candidate_paths() -> Vec<PathBuf> {
     v
 }
 
+/// Standard-Datenordner der Orca-Oberfläche (enthält `system/` mit den Systemprofilen).
+pub fn default_user_data_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if cfg!(target_os = "macos") {
+        home.map(|h| h.join("Library/Application Support/OrcaSlicer"))
+    } else if cfg!(target_os = "windows") {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("OrcaSlicer"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.map(|h| h.join(".config")))
+            .map(|c| c.join("OrcaSlicer"))
+    }
+}
+
+/// Mit Orca ausgelieferte Systemprofile (`resources/profiles`), relativ zum Programm gesucht.
+pub fn bundled_profiles_dir(binary: &Path) -> Option<PathBuf> {
+    let dir = binary.parent()?;
+    [
+        dir.join("../Resources/profiles"), // macOS: Contents/MacOS/OrcaSlicer
+        dir.join("resources/profiles"),    // AppImage (AppRun im Wurzelordner), Windows
+        dir.join("../resources/profiles"), // Linux: bin/orca-slicer
+        dir.join("../share/OrcaSlicer/profiles"),
+    ]
+    .into_iter()
+    .find(|p| p.join("Custom.json").is_file() || p.is_dir())
+}
+
+/// Eigener Datenordner von Nexus, falls Orca noch nie mit Oberfläche gestartet wurde.
+pub fn nexus_data_dir() -> PathBuf {
+    std::env::temp_dir().join("nexus-slicer-orca-daten")
+}
+
+/// Legt in `data_dir` den Ordner `system` an, der auf die mitgelieferten Profile verweist.
+pub fn ensure_system_profiles(data_dir: &Path, binary: &Path) -> Result<(), EngineError> {
+    let system = data_dir.join("system");
+    if system.exists() {
+        return Ok(());
+    }
+    let profiles = bundled_profiles_dir(binary).ok_or_else(|| {
+        EngineError::NotFound(format!("Orca-Systemprofile neben {}", binary.display()))
+    })?;
+    let profiles = fs::canonicalize(profiles)?;
+    fs::create_dir_all(data_dir)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&profiles, &system)?;
+    #[cfg(windows)]
+    copy_dir(&profiles, &system)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(to)?;
+    for e in fs::read_dir(from)? {
+        let e = e?;
+        let target = to.join(e.file_name());
+        if e.file_type()?.is_dir() { copy_dir(&e.path(), &target)? } else { fs::copy(e.path(), target).map(|_| ())? }
+    }
+    Ok(())
+}
+
 impl OrcaCli {
     pub fn new(binary: impl Into<PathBuf>) -> Self {
-        Self { binary: binary.into(), data_dir: None }
+        let binary = binary.into();
+        // Hat die Orca-Oberfläche schon Systemprofile angelegt, nutzen wir genau
+        // diese – dann entspricht der G-Code dem aus der Oberfläche.
+        let user_has_system = default_user_data_dir().is_some_and(|d| d.join("system").is_dir());
+        let data_dir = if user_has_system { None } else { Some(nexus_data_dir()) };
+        Self { binary, data_dir }
     }
 
     /// Sucht eine Orca-Installation an den üblichen Orten.
@@ -151,6 +218,9 @@ impl SlicingEngine for OrcaCli {
         for old in find_plate_gcodes(&job.output_dir)? {
             fs::remove_file(old)?;
         }
+        if let Some(dd) = &self.data_dir {
+            ensure_system_profiles(dd, &self.binary)?;
+        }
         let profiles = job.profiles.materialize(&job.output_dir.join("profile"))?;
         let args = self.build_args(job, &profiles);
 
@@ -188,7 +258,8 @@ mod tests {
 
     #[test]
     fn argumente_in_richtiger_reihenfolge() {
-        let cli = OrcaCli::new("/bin/orca");
+        let mut cli = OrcaCli::new("/bin/orca");
+        cli.data_dir = None;
         let profiles = OrcaProfilePaths {
             machine: "/p/m.json".into(),
             process: "/p/p.json".into(),
@@ -229,6 +300,30 @@ mod tests {
         let names: Vec<String> = find_plate_gcodes(&dir).unwrap().iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["plate_1.gcode", "plate_2.gcode", "plate_10.gcode"]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn systemprofile_werden_verlinkt() {
+        let base = std::env::temp_dir().join(format!("nexus-sys-{}", std::process::id()));
+        let app = base.join("app");
+        fs::create_dir_all(app.join("resources/profiles")).unwrap();
+        fs::write(app.join("resources/profiles/Custom.json"), "{}").unwrap();
+        fs::write(app.join("AppRun"), "").unwrap();
+        let data = base.join("daten");
+        ensure_system_profiles(&data, &app.join("AppRun")).unwrap();
+        assert!(data.join("system/Custom.json").is_file());
+        // Zweiter Aufruf ändert nichts und schlägt nicht fehl.
+        ensure_system_profiles(&data, &app.join("AppRun")).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn fehlende_systemprofile_werden_gemeldet() {
+        let base = std::env::temp_dir().join(format!("nexus-nosys-{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let r = ensure_system_profiles(&base.join("daten"), &base.join("orca"));
+        assert!(matches!(r, Err(EngineError::NotFound(_))));
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
