@@ -1,0 +1,27 @@
+# Beispielprofil für Nexus Slicer.
+# Jeder Abschnitt erbt von einem OrcaSlicer-Systemprofil („basis“).
+# Nur was hier steht, weicht davon ab. Unter [abschnitt.orca] können beliebige
+# weitere Orca-Einstellungen direkt gesetzt werden.
+
+name = "Beispiel Klipper"
+
+[maschine]
+basis = "MyKlipper 0.4 nozzle"
+bett_x = 235
+bett_y = 235
+max_hoehe = 250
+duese = 0.4
+
+[prozess]
+basis = "0.20mm Standard @MyKlipper"
+schichthoehe = 0.2
+erste_schicht = 0.2
+wandlinien = 2
+infill_prozent = 15
+
+[filament]
+basis = "Generic PLA @System"
+duesentemperatur = 215
+duesentemperatur_erste_schicht = 220
+betttemperatur = 60
+betttemperatur_erste_schicht = 60

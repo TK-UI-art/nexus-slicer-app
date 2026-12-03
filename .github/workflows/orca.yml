@@ -1,0 +1,99 @@
+name: Orca-Integration
+
+# Prüft Phase 1: Nexus ruft OrcaSlicer über die Kommandozeile auf und
+# erzeugt denselben G-Code wie ein direkter Orca-Aufruf mit denselben Profilen.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  orca-linux:
+    name: Würfel mit OrcaSlicer (Linux)
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Systempakete
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libwebkit2gtk-4.1-dev libsoup-3.0-dev librsvg2-dev xvfb
+
+      - name: Rust-Tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: nexus-cli bauen
+        run: cargo build --manifest-path src-tauri/Cargo.toml --release --bin nexus-cli
+
+      - name: OrcaSlicer laden (neueste Version)
+        run: |
+          gh api repos/OrcaSlicer/OrcaSlicer/releases/latest > release.json
+          jq -r '.tag_name' release.json | tee orca-version.txt
+          ASSET=$(jq -r '[.assets[].name | select(test("AppImage$"))] | (map(select(test("Ubuntu2404"))) + .)[0]' release.json)
+          echo "Lade $ASSET"
+          gh release download "$(cat orca-version.txt)" --repo OrcaSlicer/OrcaSlicer --pattern "$ASSET" --output orca.AppImage
+          chmod +x orca.AppImage
+          ./orca.AppImage --appimage-extract > /dev/null
+          echo "ORCA=$PWD/squashfs-root/AppRun" >> "$GITHUB_ENV"
+
+      - name: Virtueller Bildschirm
+        run: |
+          Xvfb :99 -screen 0 1280x1024x24 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+
+      - name: Orca-Profile aus Nexus-Profil erzeugen
+        run: src-tauri/target/release/nexus-cli orca-json --profil profiles/beispiel-klipper.toml --ausgabe out/profile
+
+      - name: A) Orca direkt aufrufen
+        run: |
+          mkdir -p out/direkt
+          "$ORCA" \
+            --load-settings "$PWD/out/profile/maschine.json;$PWD/out/profile/prozess.json" \
+            --load-filaments "$PWD/out/profile/filament.json" \
+            --arrange 1 --slice 0 \
+            --outputdir "$PWD/out/direkt" \
+            "$PWD/tests/fixtures/wuerfel_20mm.stl" 2>&1 | tee out/direkt.log
+          ls -la out/direkt
+
+      - name: B) Über nexus-cli slicen
+        run: |
+          src-tauri/target/release/nexus-cli slice \
+            --profil profiles/beispiel-klipper.toml \
+            --orca "$ORCA" \
+            --ausgabe out/nexus \
+            tests/fixtures/wuerfel_20mm.stl 2>&1 | tee out/nexus.log
+
+      - name: G-Code vergleichen (muss identisch sein)
+        run: src-tauri/target/release/nexus-cli vergleich out/direkt/plate_1.gcode out/nexus/plate_1.gcode
+
+      - name: Profilwerte im G-Code prüfen
+        run: |
+          G=out/nexus/plate_1.gcode
+          check() { grep -q "$1" "$G" && echo "OK   $1" || { echo "FEHLT $1"; exit 1; }; }
+          check "; layer_height = 0.2"
+          check "; nozzle_temperature = 215"
+          check "; hot_plate_temp = 60"
+          check "; printable_area = 0x0,235x0,235x235,0x235"
+          check "; sparse_infill_density = 15%"
+          check "; wall_loops = 2"
+          echo "Zeilen: $(wc -l < $G)"
+          grep -m3 -E "^; (estimated printing time|total layers count)" "$G" || true
+
+      - name: Ergebnisse hochladen
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: orca-integration
+          path: |
+            out/
+            orca-version.txt

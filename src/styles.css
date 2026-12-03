@@ -35,3 +35,20 @@ body {
   font-size: 0.85rem;
   opacity: 0.5;
 }
+
+.engine {
+  margin-top: 1rem !important;
+  font-size: 0.85rem;
+  max-width: 70ch;
+  text-align: center;
+}
+
+.engine.ok {
+  color: #7fd18b;
+  opacity: 1 !important;
+}
+
+.engine.fehlt {
+  color: #ffb36b;
+  opacity: 1 !important;
+}

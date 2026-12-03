@@ -6,7 +6,29 @@ Bedienung, Profilen und einer Klipper-bewussten Bewegungsplanung.
 
 ## Stand
 
-Phase 0: Grundgerüst – leeres Fenster, CI-Build für macOS (Apple Silicon + Intel).
+- Phase 0: Grundgerüst, CI-Build für macOS (Apple Silicon).
+- Phase 1: OrcaSlicer-Anbindung über die Kommandozeile, eigenes Profilformat, `nexus-cli`.
+
+## Profile
+
+Eigene Profile sind TOML-Dateien mit deutschen Schlüsseln (Beispiel: `profiles/beispiel-klipper.toml`).
+Jeder Abschnitt erbt per `basis` von einem OrcaSlicer-Systemprofil; nur abweichende Werte stehen in der Datei.
+Unter `[maschine.orca]`, `[prozess.orca]` und `[filament.orca]` lassen sich beliebige Orca-Einstellungen direkt setzen.
+
+## nexus-cli
+
+```sh
+cd src-tauri && cargo build --release --bin nexus-cli
+# Slicen mit Nexus-Profil
+target/release/nexus-cli slice --profil ../profiles/beispiel-klipper.toml --ausgabe aus ../tests/fixtures/wuerfel_20mm.stl
+# Slicen mit fertigen Orca-Profilen (z. B. aus der Orca-Oberfläche exportiert)
+target/release/nexus-cli slice --orca-profile maschine.json prozess.json filament.json --ausgabe aus modell.stl
+# G-Code vergleichen (Zeitstempel und Profilnamen werden ignoriert)
+target/release/nexus-cli vergleich a.gcode b.gcode
+```
+
+OrcaSlicer wird unter `/Applications/OrcaSlicer.app` (macOS) bzw. als `orca-slicer` im PATH gesucht;
+ein anderer Ort lässt sich mit `--orca PFAD` oder der Umgebungsvariable `NEXUS_ORCA_PATH` angeben.
 
 ## Lokal entwickeln
 

@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Nexus Slicer – Desktop-Slicer mit OrcaSlicer-CLI als Engine"
 edition = "2021"
 publish = false
+default-run = "nexus-slicer"
 
 [lib]
 name = "nexus_slicer_lib"
@@ -16,3 +17,5 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+thiserror = "2"
+toml = "0.8"
