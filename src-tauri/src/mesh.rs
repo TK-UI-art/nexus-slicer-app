@@ -4,7 +4,7 @@
 //! mit der Unterseite auf Z = 0. Die Platzierung auf der Platte (Position,
 //! Drehung um Z, Skalierung) steckt danach nur noch in [`Placement`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -375,6 +375,10 @@ pub struct Placement {
     /// Gleichmäßige Skalierung (1 = Originalgröße).
     #[serde(default = "one")]
     pub skalierung: f32,
+    /// Vollständige Lage als 3MF-Matrix (12 Werte, Zeilenvektoren, Verschiebung zuletzt).
+    /// Ist sie gesetzt, gilt nur sie (Drehung um alle Achsen, ungleiche Skalierung, Spiegeln).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix: Option<[f32; 12]>,
 }
 
 fn one() -> f32 {
@@ -382,7 +386,14 @@ fn one() -> f32 {
 }
 
 impl Placement {
+    pub fn new(x: f32, y: f32, drehung: f32, skalierung: f32) -> Placement {
+        Placement { x, y, drehung, skalierung, matrix: None }
+    }
+
     pub fn matrix(&self) -> Matrix {
+        if let Some(v) = self.matrix {
+            return Matrix([[v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]], [v[9], v[10], v[11]]]);
+        }
         let (s, c) = self.drehung.to_radians().sin_cos();
         let k = self.skalierung;
         // Zeilenvektoren: x' = x·c − y·s, y' = x·s + y·c
@@ -390,14 +401,25 @@ impl Placement {
     }
 }
 
+/// Ein Objekt auf der Platte: Name, Netz, Lage und eigene Orca-Einstellungen (Schlüssel → Wert wie in Orca).
+pub struct PlateItem<'a> {
+    pub name: &'a str,
+    pub mesh: &'a Mesh,
+    pub placement: Placement,
+    pub settings: &'a BTreeMap<String, String>,
+}
+
 /// Schreibt die Platte als 3MF. Jedes Modell wird ein eigenes Objekt mit seiner Lage.
-pub fn write_plate_3mf(path: &Path, items: &[(&str, &Mesh, Placement)]) -> Result<(), MeshError> {
+/// Eigene Einstellungen je Objekt landen wie bei Orca in `Metadata/model_settings.config`;
+/// Orca liest sie auch aus 3MF-Dateien anderer Programme.
+pub fn write_plate_3mf(path: &Path, items: &[PlateItem]) -> Result<(), MeshError> {
     let mut model = String::with_capacity(1 << 16);
     model.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     model.push_str("<model unit=\"millimeter\" xml:lang=\"de-DE\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n");
     model.push_str(" <metadata name=\"Application\">Nexus Slicer</metadata>\n <resources>\n");
-    for (i, (name, mesh, _)) in items.iter().enumerate() {
-        let esc = quick_xml::escape::escape(*name);
+    for (i, it) in items.iter().enumerate() {
+        let (name, mesh) = (it.name, it.mesh);
+        let esc = quick_xml::escape::escape(name);
         model.push_str(&format!("  <object id=\"{}\" name=\"{}\" type=\"model\">\n   <mesh>\n    <vertices>\n", i + 1, esc));
         for v in &mesh.vertices {
             model.push_str(&format!("     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n", v[0], v[1], v[2]));
@@ -409,9 +431,20 @@ pub fn write_plate_3mf(path: &Path, items: &[(&str, &Mesh, Placement)]) -> Resul
         model.push_str("    </triangles>\n   </mesh>\n  </object>\n");
     }
     model.push_str(" </resources>\n <build>\n");
-    for (i, (_, _, p)) in items.iter().enumerate() {
-        model.push_str(&format!("  <item objectid=\"{}\" transform=\"{}\"/>\n", i + 1, p.matrix().to_3mf()));
+    for (i, it) in items.iter().enumerate() {
+        model.push_str(&format!("  <item objectid=\"{}\" transform=\"{}\"/>\n", i + 1, it.placement.matrix().to_3mf()));
     }
+    let attr = |v: &str| quick_xml::escape::escape(v).replace('"', "&quot;");
+    let mut config = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
+    for (i, it) in items.iter().enumerate() {
+        let id = i + 1;
+        config.push_str(&format!("  <object id=\"{id}\">\n    <metadata key=\"name\" value=\"{}\"/>\n", attr(it.name)));
+        for (k, v) in it.settings {
+            config.push_str(&format!("    <metadata key=\"{}\" value=\"{}\"/>\n", attr(k), attr(v)));
+        }
+        config.push_str(&format!("    <part id=\"{id}\" subtype=\"normal_part\">\n      <metadata key=\"name\" value=\"{}\"/>\n    </part>\n  </object>\n", attr(it.name)));
+    }
+    config.push_str("</config>\n");
     model.push_str(" </build>\n</model>\n");
 
     let file = fs::File::create(path)?;
@@ -433,6 +466,8 @@ pub fn write_plate_3mf(path: &Path, items: &[(&str, &Mesh, Placement)]) -> Resul
 "#)?;
     zip.start_file("3D/3dmodel.model", opt).map_err(io)?;
     zip.write_all(model.as_bytes())?;
+    zip.start_file("Metadata/model_settings.config", opt).map_err(io)?;
+    zip.write_all(config.as_bytes())?;
     zip.finish().map_err(io)?;
     Ok(())
 }
@@ -486,15 +521,15 @@ mod tests {
 
     #[test]
     fn platzierung_mit_drehung() {
-        let p = Placement { x: 100.0, y: 50.0, drehung: 90.0, skalierung: 2.0 };
+        let p = Placement::new(100.0, 50.0, 90.0, 2.0);
         let r = p.matrix().apply([1.0, 0.0, 3.0]);
         assert!(approx(r, [100.0, 52.0, 6.0]), "{r:?}");
     }
 
     #[test]
     fn matrix_verkettung() {
-        let a = Placement { x: 1.0, y: 0.0, drehung: 0.0, skalierung: 2.0 }.matrix();
-        let b = Placement { x: 0.0, y: 5.0, drehung: 90.0, skalierung: 1.0 }.matrix();
+        let a = Placement::new(1.0, 0.0, 0.0, 2.0).matrix();
+        let b = Placement::new(0.0, 5.0, 90.0, 1.0).matrix();
         let p = [1.0, 0.0, 0.0];
         assert!(approx(a.then(&b).apply(p), b.apply(a.apply(p))));
     }
@@ -504,9 +539,11 @@ mod tests {
         let mut cube = parse_stl(cube_ascii().as_bytes()).unwrap();
         cube.normalize();
         let path = std::env::temp_dir().join(format!("nexus-platte-{}.3mf", std::process::id()));
+        let leer = BTreeMap::new();
+        let eigene = BTreeMap::from([("wall_loops".to_string(), "5".to_string()), ("sparse_infill_pattern".to_string(), "gyroid".to_string())]);
         let items = [
-            ("Würfel <1>", &cube, Placement { x: 50.0, y: 60.0, drehung: 0.0, skalierung: 1.0 }),
-            ("Würfel 2", &cube, Placement { x: 150.0, y: 150.0, drehung: 45.0, skalierung: 0.5 }),
+            PlateItem { name: "Würfel <1>", mesh: &cube, placement: Placement::new(50.0, 60.0, 0.0, 1.0), settings: &leer },
+            PlateItem { name: "Würfel 2", mesh: &cube, placement: Placement::new(150.0, 150.0, 45.0, 0.5), settings: &eigene },
         ];
         write_plate_3mf(&path, &items).unwrap();
         let back = parse_3mf(&fs::read(&path).unwrap()).unwrap();
@@ -515,7 +552,19 @@ mod tests {
         assert!(approx(b.min, [40.0, 50.0, 0.0]), "{b:?}");
         assert!((b.max[0] - (150.0 + 10.0 * std::f32::consts::SQRT_2 * 0.5)).abs() < 1e-3, "{b:?}");
         assert!((b.max[2] - 20.0).abs() < 1e-4);
+        let mut zip = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+        let mut cfg = String::new();
+        zip.by_name("Metadata/model_settings.config").unwrap().read_to_string(&mut cfg).unwrap();
+        assert!(cfg.contains(r#"<object id="2">"#) && cfg.contains(r#"<metadata key="wall_loops" value="5"/>"#), "{cfg}");
+        assert!(cfg.contains(r#"value="Würfel &lt;1&gt;""#), "{cfg}");
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn volle_matrix_hat_vorrang() {
+        let mut p = Placement::new(1.0, 2.0, 90.0, 3.0);
+        p.matrix = Some([-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 10.0, 20.0, 5.0]);
+        assert!(approx(p.matrix().apply([1.0, 1.0, 1.0]), [9.0, 21.0, 6.0]));
     }
 
     #[test]

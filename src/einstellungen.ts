@@ -25,12 +25,12 @@ export interface OptionDef {
   nullable?: boolean;
 }
 
-interface Gruppe {
+export interface Gruppe {
   gruppe: string;
   gruppe_de: string;
   optionen: string[];
 }
-interface Seite {
+export interface Seite {
   seite: string;
   seite_de: string;
   gruppen: Gruppe[];
@@ -38,7 +38,8 @@ interface Seite {
 export interface Schema {
   orca_version: string;
   optionen: Record<string, OptionDef>;
-  arten: Record<"machine" | "process" | "filament", string[]>;
+  /** Optionen je Profilart; `objekt` = was Orca pro Objekt überschreiben lässt. */
+  arten: Record<"machine" | "process" | "filament" | "objekt", string[]>;
   seiten: Record<"machine" | "process" | "filament", Seite[]>;
 }
 
@@ -262,18 +263,141 @@ export function anzeigeWert(def: OptionDef | undefined, v: unknown): string {
   return def.einheit && t !== "" && !t.endsWith("%") ? `${t.replace(".", ",")} ${def.einheit}` : t.replace(".", ",");
 }
 
+// ------------------------------------------------------------------ Quellen für das Einstellungsfenster
+
+/** Was das Einstellungsfenster bearbeitet: ein Teil des Profils oder ein einzelnes Objekt. */
+export interface Quelle {
+  titel(): string;
+  seiten(): Seite[];
+  bereit(): boolean;
+  wert(key: string): unknown;
+  /** Wert ohne eigene Änderung (Orca-Profil bzw. Profilwert für Objekte). */
+  basisWert(key: string): unknown;
+  basisName: string;
+  geaendert(key: string): boolean;
+  anzahl(): number;
+  setze(key: string, wert: unknown): void;
+  zuruecksetzen(key: string): void;
+  alleZuruecksetzen(): void;
+}
+
+export class ProfilQuelle implements Quelle {
+  basisName = "Orca-Wert";
+  constructor(private stand: Profilstand, readonly art: Art) {}
+  titel(): string {
+    const a = this.stand.aktiv;
+    return a ? { maschine: "Drucker", prozess: "Druckeinstellungen", filament: "Filament" }[this.art] + " · " + a.basis[this.art] : "";
+  }
+  seiten(): Seite[] {
+    return this.stand.schema.seiten[ART_SCHEMA[this.art]];
+  }
+  bereit(): boolean {
+    return !!this.stand.aktiv?.basisWerte;
+  }
+  wert(k: string): unknown {
+    return this.stand.wert(k);
+  }
+  basisWert(k: string): unknown {
+    return this.stand.basisWert(k);
+  }
+  geaendert(k: string): boolean {
+    return this.stand.geaendert(k);
+  }
+  anzahl(): number {
+    return this.stand.anzahlAenderungen(this.art);
+  }
+  setze(k: string, v: unknown): void {
+    this.stand.setze(k, v);
+  }
+  zuruecksetzen(k: string): void {
+    this.stand.zuruecksetzen(k);
+  }
+  alleZuruecksetzen(): void {
+    this.stand.alleZuruecksetzen(this.art);
+  }
+}
+
+/** Seiten der Druckeinstellungen, beschränkt auf Optionen, die Orca pro Objekt erlaubt. */
+export function objektSeiten(s: Schema): Seite[] {
+  const erlaubt = new Set(s.arten.objekt ?? []);
+  return s.seiten.process
+    .map((p) => ({ ...p, gruppen: p.gruppen.map((g) => ({ ...g, optionen: g.optionen.filter((k) => erlaubt.has(k)) })).filter((g) => g.optionen.length) }))
+    .filter((p) => p.gruppen.length);
+}
+
+/** Eigene Einstellungen eines Objekts; ohne eigene Änderung gilt der Wert aus dem Profil. */
+export class ObjektQuelle implements Quelle {
+  basisName = "Profilwert";
+  private seitenCache: Seite[];
+  constructor(
+    private stand: Profilstand,
+    private name: () => string,
+    private werte: () => Record<string, unknown>,
+    private geaendertCb: (vorher: Record<string, unknown>) => void,
+  ) {
+    this.seitenCache = objektSeiten(stand.schema);
+  }
+  titel(): string {
+    return `Objekt · ${this.name()}`;
+  }
+  seiten(): Seite[] {
+    return this.seitenCache;
+  }
+  bereit(): boolean {
+    return !!this.stand.aktiv?.basisWerte;
+  }
+  wert(k: string): unknown {
+    const w = this.werte();
+    return k in w ? w[k] : this.stand.wert(k);
+  }
+  basisWert(k: string): unknown {
+    return this.stand.wert(k);
+  }
+  geaendert(k: string): boolean {
+    return k in this.werte();
+  }
+  anzahl(): number {
+    return Object.keys(this.werte()).length;
+  }
+  setze(k: string, v: unknown): void {
+    const w = this.werte();
+    const vorher = { ...w };
+    if (gleich(v, this.stand.wert(k))) delete w[k];
+    else w[k] = v;
+    this.geaendertCb(vorher);
+  }
+  zuruecksetzen(k: string): void {
+    const w = this.werte();
+    const vorher = { ...w };
+    delete w[k];
+    this.geaendertCb(vorher);
+  }
+  alleZuruecksetzen(): void {
+    const w = this.werte();
+    const vorher = { ...w };
+    for (const k of Object.keys(w)) delete w[k];
+    this.geaendertCb(vorher);
+  }
+}
+
+/** Wert im Textformat, das Orca in 3MF-Objekteinstellungen erwartet (Listen mit Komma). */
+export function orcaText(v: unknown): string {
+  return Array.isArray(v) ? v.map(String).join(",") : String(v ?? "");
+}
+
 // ------------------------------------------------------------------ Einstellungsfenster
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 
 export class Einstellungsfenster {
-  private art: Art = "prozess";
+  private q: Quelle;
   private seite = 0;
   private erweitert = localStorage.getItem("nexus.erweitert") === "1";
   private suche = "";
   readonly el: HTMLElement;
 
   constructor(private stand: Profilstand, private schema: Schema) {
+    this.q = new ProfilQuelle(stand, "prozess");
     this.el = document.createElement("div");
     this.el.className = "fpan card";
     this.el.hidden = true;
@@ -289,8 +413,18 @@ export class Einstellungsfenster {
   }
 
   oeffne(art: Art, seitenName?: string): void {
-    this.art = art;
-    const seiten = this.schema.seiten[ART_SCHEMA[art]];
+    this.oeffneQuelle(new ProfilQuelle(this.stand, art), seitenName);
+  }
+
+  /** Bearbeitet eine beliebige Quelle, z. B. die Einstellungen eines Objekts. */
+  oeffneQuelle(q: Quelle, seitenName?: string): void {
+    const vorher = this.q;
+    this.q = q;
+    const seiten = q.seiten();
+    if (vorher.seiten() !== seiten && !seitenName) {
+      const alt = vorher.seiten()[this.seite]?.seite;
+      seitenName = alt;
+    }
     const i = seitenName ? seiten.findIndex((s) => s.seite === seitenName) : -1;
     if (i >= 0) this.seite = i;
     else if (this.seite >= seiten.length) this.seite = 0;
@@ -308,10 +442,9 @@ export class Einstellungsfenster {
     if (this.offen) this.zeichne();
   }
 
-  private titel(): string {
-    const a = this.stand.aktiv;
-    if (!a) return "";
-    return { maschine: "Drucker", prozess: "Druckeinstellungen", filament: "Filament" }[this.art] + " · " + a.basis[this.art];
+  /** Bearbeitet das Fenster gerade diese Quelle (bzw. eine Quelle dieser Klasse)? */
+  zeigt(pruefe: (q: Quelle) => boolean): boolean {
+    return this.offen && pruefe(this.q);
   }
 
   private sichtbar(key: string): boolean {
@@ -321,25 +454,24 @@ export class Einstellungsfenster {
       const q = this.suche.toLowerCase();
       return [def.label_de, def.label, key, def.hilfe_de ?? ""].some((t) => t.toLowerCase().includes(q));
     }
-    return this.erweitert ? def.modus !== "entwickler" || this.stand.geaendert(key) : def.modus === "einfach" || this.stand.geaendert(key);
+    return this.erweitert ? def.modus !== "entwickler" || this.q.geaendert(key) : def.modus === "einfach" || this.q.geaendert(key);
   }
 
   private zeichne(): void {
-    const seiten = this.schema.seiten[ART_SCHEMA[this.art]];
-    const a = this.stand.aktiv;
-    const n = this.stand.anzahlAenderungen(this.art);
+    const seiten = this.q.seiten();
+    const n = this.q.anzahl();
     const scrollTop = this.el.querySelector(".fbody")?.scrollTop ?? 0;
-    let html = `<div class="fph"><b>${esc(this.titel())}</b><button type="button" class="fpx" data-x aria-label="Schließen">✕</button></div>`;
+    let html = `<div class="fph"><b>${esc(this.q.titel())}</b><button type="button" class="fpx" data-x aria-label="Schließen">✕</button></div>`;
     html += `<div class="ftool"><input type="search" class="fsuche" placeholder="Einstellung suchen …" value="${esc(this.suche)}">`;
     html += `<div class="mode"><button type="button" data-m="0" class="${this.erweitert ? "" : "on"}">Einfach</button><button type="button" data-m="1" class="${this.erweitert ? "on" : ""}">Erweitert</button></div></div>`;
     if (!this.suche) {
       html += `<nav class="tabs">${seiten.map((s, i) => `<button type="button" data-s="${i}" class="${i === this.seite ? "on" : ""}">${esc(s.seite_de)}</button>`).join("")}</nav>`;
     }
     html += `<div class="fbody">`;
-    if (!a?.basisWerte) {
+    if (!this.q.bereit()) {
       html += `<p class="empty">Werte werden von OrcaSlicer geladen …</p>`;
     } else {
-      const gezeigt = this.suche ? seiten : [seiten[this.seite]];
+      const gezeigt = this.suche ? seiten : [seiten[Math.min(this.seite, seiten.length - 1)]];
       let leer = true;
       for (const s of gezeigt) {
         for (const g of s.gruppen) {
@@ -365,12 +497,12 @@ export class Einstellungsfenster {
 
   private zeile(key: string): string {
     const def = this.schema.optionen[key];
-    const v = this.stand.wert(key);
+    const v = this.q.wert(key);
     const t = alsText(v);
-    const chg = this.stand.geaendert(key);
+    const chg = this.q.geaendert(key);
     const tip = esc([def.hilfe_de ?? "", `(${key})`].join(" "));
     const label = esc(def.voll_de ?? def.label_de);
-    const reset = `<button type="button" class="frs" data-r="${key}" title="Auf Orca-Wert zurücksetzen: ${esc(anzeigeWert(def, this.stand.basisWert(key)))}">↺</button>`;
+    const reset = `<button type="button" class="frs" data-r="${key}" title="Auf ${this.q.basisName} zurücksetzen: ${esc(anzeigeWert(def, this.q.basisWert(key)))}">↺</button>`;
     let ctl: string;
     const dis = def.nurlesen ? " disabled" : "";
     if (def.typ.startsWith("Bool")) {
@@ -394,7 +526,7 @@ export class Einstellungsfenster {
   private verbinde(): void {
     this.el.querySelector("[data-x]")?.addEventListener("click", () => this.schliessen());
     this.el.querySelector("[data-alle]")?.addEventListener("click", () => {
-      this.stand.alleZuruecksetzen(this.art);
+      this.q.alleZuruecksetzen();
       this.zeichne();
     });
     const suche = this.el.querySelector<HTMLInputElement>(".fsuche");
@@ -421,7 +553,7 @@ export class Einstellungsfenster {
     }
     for (const b of this.el.querySelectorAll<HTMLButtonElement>("[data-r]")) {
       b.addEventListener("click", () => {
-        this.stand.zuruecksetzen(b.dataset.r!);
+        this.q.zuruecksetzen(b.dataset.r!);
         this.zeichne();
       });
     }
@@ -429,7 +561,7 @@ export class Einstellungsfenster {
       const key = el.dataset.k!;
       const def = this.schema.optionen[key];
       const uebernehmen = () => {
-        const alt = this.stand.wert(key);
+        const alt = this.q.wert(key);
         let neu: unknown;
         if (el instanceof HTMLInputElement && el.type === "checkbox") neu = mitErstem(alt, el.checked ? "1" : "0", def.typ);
         else if (def.typ === "Points") neu = el.value.split(/[,;]\s*/).map((s) => s.trim()).filter(Boolean);
@@ -451,11 +583,11 @@ export class Einstellungsfenster {
           el.classList.remove("bad");
           neu = mitErstem(alt, s, def.typ);
         }
-        this.stand.setze(key, neu);
+        this.q.setze(key, neu);
         const r = el.closest(".r") ?? el.previousElementSibling;
-        r?.classList.toggle("chg", this.stand.geaendert(key));
+        r?.classList.toggle("chg", this.q.geaendert(key));
         this.el.querySelector(".fpn")!.textContent = (() => {
-          const n = this.stand.anzahlAenderungen(this.art);
+          const n = this.q.anzahl();
           return `${n ? `${n} eigene ${n === 1 ? "Änderung" : "Änderungen"}` : "Keine eigenen Änderungen"} · OrcaSlicer ${this.schema.orca_version}`;
         })();
       };

@@ -198,6 +198,16 @@ def read_preset_lists(path: str, extruder_keys=()) -> dict:
 
 # --------------------------------------------------------------------- Seitenaufbau
 
+def read_object_keys(path: str) -> set:
+    """Optionen, die Orca pro Objekt oder Bereich überschreiben lässt (PrintObjectConfig, PrintRegionConfig)."""
+    src = open(path, encoding="utf-8").read()
+    keys = set()
+    for m in re.finditer(r"^PRINT_CONFIG_CLASS_DEFINE\(\s*(\w+),(.*?)\n\)", src, re.S | re.M):
+        if m.group(1) in ("PrintObjectConfig", "PrintRegionConfig"):
+            keys.update(re.findall(r"\(\(\s*[\w<>:, ]+?,\s*(\w+)\)\)", m.group(2)))
+    return keys
+
+
 def read_layout(path: str, tr: dict) -> dict:
     src = open(path, encoding="utf-8").read()
     funcs = {
@@ -386,6 +396,10 @@ def main():
     m = re.search(r'set\(SoftFever_VERSION "([^"]+)"', open(os.path.join(root, "version.inc")).read()) if os.path.exists(os.path.join(root, "version.inc")) else None
     if m:
         version = m.group(1)
+    hpp = os.path.join(root, "src/libslic3r/PrintConfig.hpp")
+    if os.path.exists(hpp):
+        objekt = read_object_keys(hpp)
+        lists["objekt"] = [k for k in lists["process"] if k in objekt and not intern.match(k)]
     used = {k for kind in lists for k in lists[kind]}
     schema = OrderedDict(
         orca_version=version,

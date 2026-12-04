@@ -3,13 +3,20 @@
 
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 
+/** Lage eines Modells: Mitte (x, y), Drehung als Quaternion, Skalierung je Achse (negativ = gespiegelt).
+ *  Die Höhe ergibt sich: Das Modell liegt immer auf dem Bett. */
 export interface Lage {
   x: number;
   y: number;
-  drehung: number; // Grad um Z
-  skalierung: number; // 1 = 100 %
+  q: [number, number, number, number];
+  s: [number, number, number];
 }
+
+export const neueLage = (x = 0, y = 0): Lage => ({ x, y, q: [0, 0, 0, 1], s: [1, 1, 1] });
+
+export type Werkzeug = "verschieben" | "drehen" | "skalieren" | "flaeche" | null;
 
 /** Farben je Linientyp (Index wie TYPE_NAMES im Rust-Teil). */
 export const TYP_FARBEN = [
@@ -29,7 +36,8 @@ export interface Schicht {
 
 interface ModellObjekt {
   mesh: THREE.Mesh;
-  lage: Lage;
+  /** Halbe Höhe des Netzes: Die Ansicht dreht um die Mitte, Orca bekommt das Netz mit Boden bei z = 0. */
+  hz: number;
 }
 
 function cssFarbe(name: string, fallback: string): THREE.Color {
@@ -61,15 +69,20 @@ export class Viewer {
   private modus: "vorbereiten" | "vorschau" = "vorbereiten";
   private raycaster = new THREE.Raycaster();
   private ebene = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
-  private ziehen: { id: number; start: THREE.Vector3; lage0: Lage; bewegt: boolean } | null = null;
+  private ziehen: { id: number; start: THREE.Vector3; x0: number; y0: number; bewegt: boolean } | null = null;
   private druckPunkt: { x: number; y: number } | null = null;
+  private gizmo: TransformControls;
+  private werkzeug: Werkzeug = null;
+  private flaechenMarke: THREE.Mesh;
 
   /** Wird bei Auswahl (oder Abwahl mit null) aufgerufen. */
   onAuswahl: (id: number | null) => void = () => {};
-  /** Während des Ziehens: neue Lage eines Modells. */
-  onVerschieben: (id: number, x: number, y: number) => void = () => {};
-  /** Ende des Ziehens. */
-  onVerschiebenEnde: (id: number) => void = () => {};
+  /** Eine Bearbeitung (Ziehen, Griff, Auf Fläche legen) beginnt – Zeitpunkt für „Rückgängig“. */
+  onLageStart: (id: number) => void = () => {};
+  /** Während der Bearbeitung: neue Lage eines Modells. */
+  onLage: (id: number, lage: Lage) => void = () => {};
+  /** Ende der Bearbeitung. */
+  onLageEnde: (id: number) => void = () => {};
 
   constructor(private canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
@@ -86,6 +99,36 @@ export class Viewer {
     sonne.position.set(-0.5, -1, 1.6);
     this.scene.add(sonne);
     this.scene.add(this.bett, this.vorschauGruppe);
+
+    // Griffe zum Verschieben, Drehen und Skalieren (wie in Orca: M, R, S).
+    this.gizmo = new TransformControls(this.camera, canvas);
+    this.gizmo.setSize(0.9);
+    this.gizmo.showZ = false;
+    this.gizmo.addEventListener("change", () => this.render());
+    this.gizmo.addEventListener("dragging-changed", (e) => {
+      const an = Boolean((e as unknown as { value: boolean }).value);
+      this.controls.enabled = !an;
+      const id = this.ausgewaehlt;
+      if (id === null) return;
+      if (an) this.onLageStart(id);
+      else this.onLageEnde(id);
+    });
+    this.gizmo.addEventListener("objectChange", () => {
+      const id = this.ausgewaehlt;
+      const o = id === null ? undefined : this.modelle.get(id);
+      if (!o || id === null) return;
+      this.aufsBett(o);
+      this.onLage(id, this.lageVon(o));
+    });
+    this.scene.add(this.gizmo.getHelper());
+
+    this.flaechenMarke = new THREE.Mesh(
+      new THREE.BufferGeometry(),
+      new THREE.MeshBasicMaterial({ color: "#69e84a", transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthTest: false }),
+    );
+    this.flaechenMarke.visible = false;
+    this.flaechenMarke.renderOrder = 10;
+    this.scene.add(this.flaechenMarke);
 
     new ResizeObserver(() => this.groesse()).observe(canvas);
     canvas.addEventListener("pointerdown", (e) => this.druck(e));
@@ -181,18 +224,22 @@ export class Viewer {
   fuegeModellHinzu(id: number, positionen: Float32Array, lage: Lage): void {
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", new THREE.BufferAttribute(positionen, 3));
+    g.computeBoundingBox();
+    const hz = (g.boundingBox!.max.z + g.boundingBox!.min.z) / 2;
+    g.translate(0, 0, -hz);
     g.computeVertexNormals();
     g.computeBoundingBox();
-    const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ roughness: 0.7, metalness: 0.05 }));
+    const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ roughness: 0.7, metalness: 0.05, side: THREE.DoubleSide }));
     m.userData.id = id;
     this.scene.add(m);
-    this.modelle.set(id, { mesh: m, lage: { ...lage } });
+    this.modelle.set(id, { mesh: m, hz });
     this.setzeLage(id, lage);
   }
 
   entferneModell(id: number): void {
     const o = this.modelle.get(id);
     if (!o) return;
+    if (this.gizmo.object === o.mesh) this.gizmo.detach();
     this.scene.remove(o.mesh);
     o.mesh.geometry.dispose();
     (o.mesh.material as THREE.Material).dispose();
@@ -201,15 +248,51 @@ export class Viewer {
     this.render();
   }
 
-  setzeLage(id: number, lage: Lage): void {
+  /** Setzt die Lage; die Höhe wird so gewählt, dass das Modell auf dem Bett liegt. Gibt die tatsächliche Lage zurück. */
+  setzeLage(id: number, lage: Lage): Lage | null {
     const o = this.modelle.get(id);
-    if (!o) return;
-    o.lage = { ...lage };
+    if (!o) return null;
     o.mesh.position.set(lage.x, lage.y, 0);
-    o.mesh.rotation.set(0, 0, THREE.MathUtils.degToRad(lage.drehung));
-    o.mesh.scale.setScalar(lage.skalierung);
-    o.mesh.updateMatrixWorld(true);
+    o.mesh.quaternion.set(...lage.q).normalize();
+    o.mesh.scale.set(...lage.s);
+    this.aufsBett(o);
     this.render();
+    return this.lageVon(o);
+  }
+
+  lage(id: number): Lage | null {
+    const o = this.modelle.get(id);
+    return o ? this.lageVon(o) : null;
+  }
+
+  private lageVon(o: ModellObjekt): Lage {
+    const m = o.mesh;
+    return {
+      x: Math.round(m.position.x * 1000) / 1000,
+      y: Math.round(m.position.y * 1000) / 1000,
+      q: [m.quaternion.x, m.quaternion.y, m.quaternion.z, m.quaternion.w],
+      s: [m.scale.x, m.scale.y, m.scale.z],
+    };
+  }
+
+  /** Hebt oder senkt das Modell, bis sein tiefster Punkt auf dem Bett liegt. */
+  private aufsBett(o: ModellObjekt): void {
+    o.mesh.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(o.mesh, true);
+    if (Number.isFinite(box.min.z)) {
+      o.mesh.position.z -= box.min.z;
+      o.mesh.updateMatrixWorld(true);
+    }
+  }
+
+  /** Lage als 3MF-Matrix (Zeilenvektoren, 12 Werte) für das Netz, wie es der Rust-Teil kennt (Boden bei z = 0). */
+  matrix3mf(id: number): number[] | null {
+    const o = this.modelle.get(id);
+    if (!o) return null;
+    o.mesh.updateMatrixWorld(true);
+    const m = new THREE.Matrix4().multiplyMatrices(o.mesh.matrixWorld, new THREE.Matrix4().makeTranslation(0, 0, -o.hz));
+    const e = m.elements;
+    return [e[0], e[1], e[2], e[4], e[5], e[6], e[8], e[9], e[10], e[12], e[13], e[14]].map((v) => Math.round(v * 1e6) / 1e6);
   }
 
   /** Grundriss (achsparallel) und Höhe eines Modells in Plattenkoordinaten. */
@@ -223,6 +306,90 @@ export class Viewer {
   waehle(id: number | null): void {
     this.ausgewaehlt = id;
     for (const [mid] of this.modelle) this.faerbe(mid);
+    this.aktualisiereGizmo();
+    this.render();
+  }
+
+  // ------------------------------------------------------------ Werkzeuge
+
+  setzeWerkzeug(w: Werkzeug): void {
+    this.werkzeug = w;
+    this.flaechenMarke.visible = false;
+    this.aktualisiereGizmo();
+    this.canvas.style.cursor = w === "flaeche" ? "crosshair" : "grab";
+    this.render();
+  }
+
+  private aktualisiereGizmo(): void {
+    const o = this.ausgewaehlt === null ? undefined : this.modelle.get(this.ausgewaehlt);
+    const w = this.werkzeug;
+    if (!o || this.modus !== "vorbereiten" || (w !== "verschieben" && w !== "drehen" && w !== "skalieren")) {
+      this.gizmo.detach();
+      return;
+    }
+    this.gizmo.setMode(w === "verschieben" ? "translate" : w === "drehen" ? "rotate" : "scale");
+    // Drehen um die Achsen des Druckers, Skalieren entlang der Achsen des Modells.
+    this.gizmo.setSpace(w === "skalieren" ? "local" : "world");
+    this.gizmo.showZ = w !== "verschieben";
+    this.gizmo.attach(o.mesh);
+  }
+
+  /** Dreht das Modell so, dass die Fläche mit der Normalen `n` (Weltkoordinaten) unten liegt. */
+  private legeAuf(id: number, n: THREE.Vector3): void {
+    const o = this.modelle.get(id);
+    if (!o) return;
+    this.onLageStart(id);
+    const dq = new THREE.Quaternion().setFromUnitVectors(n.clone().normalize(), new THREE.Vector3(0, 0, -1));
+    o.mesh.quaternion.premultiply(dq).normalize();
+    this.aufsBett(o);
+    this.render();
+    this.onLage(id, this.lageVon(o));
+    this.onLageEnde(id);
+  }
+
+  /** Weltnormale und Eckpunkte des getroffenen Dreiecks. */
+  private trefferFlaeche(e: PointerEvent): { id: number; n: THREE.Vector3; ecken: THREE.Vector3[] } | null {
+    this.strahl(e);
+    const hits = this.raycaster.intersectObjects([...this.modelle.values()].map((o) => o.mesh), false);
+    const h = hits[0];
+    if (!h?.face) return null;
+    const mesh = h.object as THREE.Mesh;
+    const pos = mesh.geometry.getAttribute("position");
+    const ecken = [h.face.a, h.face.b, h.face.c].map((i) => new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld));
+    const n = new THREE.Vector3().subVectors(ecken[1], ecken[0]).cross(new THREE.Vector3().subVectors(ecken[2], ecken[0])).normalize();
+    return { id: mesh.userData.id as number, n, ecken };
+  }
+
+  /** Alle Dreiecke markieren, die mit dem getroffenen in einer Ebene liegen (zusammenhängende ebene Fläche). */
+  private zeigeFlaeche(t: { id: number; n: THREE.Vector3; ecken: THREE.Vector3[] } | null): void {
+    if (!t) {
+      if (this.flaechenMarke.visible) {
+        this.flaechenMarke.visible = false;
+        this.render();
+      }
+      return;
+    }
+    const o = this.modelle.get(t.id)!;
+    const pos = o.mesh.geometry.getAttribute("position");
+    const d = t.n.dot(t.ecken[0]);
+    const pts: number[] = [];
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+    const n = new THREE.Vector3();
+    for (let i = 0; i < pos.count; i += 3) {
+      a.fromBufferAttribute(pos, i).applyMatrix4(o.mesh.matrixWorld);
+      b.fromBufferAttribute(pos, i + 1).applyMatrix4(o.mesh.matrixWorld);
+      c.fromBufferAttribute(pos, i + 2).applyMatrix4(o.mesh.matrixWorld);
+      n.subVectors(b, a).cross(c.clone().sub(a));
+      const len = n.length();
+      if (!len) continue;
+      n.divideScalar(len);
+      if (n.dot(t.n) > 0.9995 && Math.abs(t.n.dot(a) - d) < 0.05) pts.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
+    this.flaechenMarke.geometry.dispose();
+    this.flaechenMarke.geometry = g;
+    this.flaechenMarke.visible = true;
     this.render();
   }
 
@@ -266,13 +433,28 @@ export class Viewer {
   private druck(e: PointerEvent): void {
     this.druckPunkt = { x: e.clientX, y: e.clientY };
     if (this.modus !== "vorbereiten" || e.button !== 0) return;
+    // Ein Griff wurde getroffen: Das übernimmt TransformControls.
+    if (this.gizmo.object && this.gizmo.axis !== null) return;
+    if (this.werkzeug === "flaeche") {
+      const t = this.trefferFlaeche(e);
+      if (t) {
+        if (this.ausgewaehlt !== t.id) {
+          this.waehle(t.id);
+          this.onAuswahl(t.id);
+        }
+        this.legeAuf(t.id, t.n);
+        this.zeigeFlaeche(null);
+        this.druckPunkt = null;
+      }
+      return;
+    }
     const id = this.trefferModell(e);
     if (id === null) return;
     const start = this.ebenenPunkt(e);
     const o = this.modelle.get(id);
     if (!start || !o) return;
     this.controls.enabled = false;
-    this.ziehen = { id, start, lage0: { ...o.lage }, bewegt: false };
+    this.ziehen = { id, start, x0: o.mesh.position.x, y0: o.mesh.position.y, bewegt: false };
     this.canvas.setPointerCapture(e.pointerId);
     if (this.ausgewaehlt !== id) {
       this.waehle(id);
@@ -282,17 +464,24 @@ export class Viewer {
 
   private bewegen(e: PointerEvent): void {
     if (!this.ziehen) {
-      if (this.modus === "vorbereiten") this.canvas.style.cursor = this.trefferModell(e) !== null ? "move" : "grab";
+      if (this.modus !== "vorbereiten" || e.buttons) return;
+      if (this.werkzeug === "flaeche") return this.zeigeFlaeche(this.trefferFlaeche(e));
+      if (this.gizmo.dragging || (this.gizmo.object && this.gizmo.axis !== null)) return;
+      this.canvas.style.cursor = this.trefferModell(e) !== null ? "move" : "grab";
       return;
     }
     const p = this.ebenenPunkt(e);
     if (!p) return;
     const z = this.ziehen;
-    const x = Math.round((z.lage0.x + p.x - z.start.x) * 10) / 10;
-    const y = Math.round((z.lage0.y + p.y - z.start.y) * 10) / 10;
+    const o = this.modelle.get(z.id);
+    if (!o) return;
+    if (!z.bewegt) this.onLageStart(z.id);
     z.bewegt = true;
-    this.setzeLage(z.id, { ...z.lage0, x, y });
-    this.onVerschieben(z.id, x, y);
+    o.mesh.position.x = Math.round((z.x0 + p.x - z.start.x) * 10) / 10;
+    o.mesh.position.y = Math.round((z.y0 + p.y - z.start.y) * 10) / 10;
+    o.mesh.updateMatrixWorld(true);
+    this.render();
+    this.onLage(z.id, this.lageVon(o));
   }
 
   private loslassen(e: PointerEvent): void {
@@ -301,8 +490,8 @@ export class Viewer {
       const z = this.ziehen;
       this.ziehen = null;
       this.controls.enabled = true;
-      if (z.bewegt) this.onVerschiebenEnde(z.id);
-    } else if (kurz && this.modus === "vorbereiten" && e.button === 0 && this.ausgewaehlt !== null) {
+      if (z.bewegt) this.onLageEnde(z.id);
+    } else if (kurz && this.modus === "vorbereiten" && e.button === 0 && this.ausgewaehlt !== null && !this.gizmo.dragging && this.werkzeug !== "flaeche") {
       // Klick ins Leere hebt die Auswahl auf.
       this.waehle(null);
       this.onAuswahl(null);
@@ -317,6 +506,8 @@ export class Viewer {
     // In der Vorschau zählen nur die Bahnen; Modelle ausblenden.
     for (const o of this.modelle.values()) o.mesh.visible = m === "vorbereiten";
     this.vorschauGruppe.visible = m === "vorschau";
+    this.flaechenMarke.visible = false;
+    this.aktualisiereGizmo();
     this.canvas.style.cursor = "grab";
     this.render();
   }

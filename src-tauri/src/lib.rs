@@ -4,7 +4,7 @@ pub mod gcode_preview;
 pub mod mesh;
 pub mod profile;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -297,6 +297,9 @@ fn modell_entfernen(id: u32, state: State<'_, AppState>) {
 struct PlattenObjekt {
     id: u32,
     platzierung: Placement,
+    /// Eigene Orca-Einstellungen nur für dieses Objekt.
+    #[serde(default)]
+    einstellungen: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -325,7 +328,7 @@ async fn platte_slicen(objekte: Vec<PlattenObjekt>, profil: String, app: tauri::
         let mut items = Vec::new();
         for o in &objekte {
             let m = modelle.get(&o.id).ok_or("Modell nicht gefunden")?;
-            items.push((m.name.as_str(), &m.mesh, o.platzierung));
+            items.push(mesh::PlateItem { name: m.name.as_str(), mesh: &m.mesh, placement: o.platzierung, settings: &o.einstellungen });
         }
         mesh::write_plate_3mf(&platte, &items).map_err(fehler)?;
     }

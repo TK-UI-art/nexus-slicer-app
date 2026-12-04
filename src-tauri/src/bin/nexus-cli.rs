@@ -21,8 +21,9 @@ Befehle:
   slice --profil P.toml [--orca PFAD] [--ausgabe DIR] [--ohne-anordnen] MODELL...
   slice --orca-profile MASCHINE.json PROZESS.json FILAMENT.json [--orca PFAD] [--ausgabe DIR] MODELL...
   orca-json --profil P.toml --ausgabe DIR     Orca-Profile aus Nexus-Profil erzeugen
-  platte --profil P.toml [--orca PFAD] [--ausgabe DIR] DATEI@X,Y[,DREHUNG[,SKALIERUNG]]...
-                                              Modelle an festen Positionen slicen (ohne Anordnen)
+  platte --profil P.toml [--orca PFAD] [--ausgabe DIR] DATEI@X,Y[,DREHUNG[,SKALIERUNG]][%SCHLÜSSEL=WERT...]...
+                                              Modelle an festen Positionen slicen (ohne Anordnen),
+                                              optional mit eigenen Orca-Einstellungen je Objekt
   aufloesen --profil P.toml [--orca PFAD] [--ausgabe DIR]
                                               Profil von Orca vollständig auflösen lassen (JSON)
   gcode-info DATEI.gcode                      Druckzeit, Filament, Schichten, Umriss der Bahnen
@@ -154,7 +155,7 @@ fn cmd_platte(args: &[String]) -> Result<ExitCode, String> {
     let mut profil: Option<PathBuf> = None;
     let mut orca: Option<PathBuf> = None;
     let mut ausgabe = PathBuf::from("nexus-ausgabe");
-    let mut teile: Vec<(PathBuf, Placement)> = Vec::new();
+    let mut teile: Vec<(PathBuf, Placement, std::collections::BTreeMap<String, String>)> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -163,14 +164,22 @@ fn cmd_platte(args: &[String]) -> Result<ExitCode, String> {
             "--ausgabe" => ausgabe = take_value(args, &mut i, "--ausgabe")?.into(),
             other if other.starts_with("--") => return Err(format!("Unbekannte Option {other}")),
             teil => {
-                let (datei, lage) = teil.rsplit_once('@').ok_or_else(|| format!("{teil}: erwartet DATEI@X,Y"))?;
+                let (datei, rest) = teil.rsplit_once('@').ok_or_else(|| format!("{teil}: erwartet DATEI@X,Y"))?;
+                let mut stuecke = rest.split('%');
+                let lage = stuecke.next().unwrap_or_default();
+                let mut eigene = std::collections::BTreeMap::new();
+                for kv in stuecke.filter(|k| !k.is_empty()) {
+                    let (k, v) = kv.split_once('=').ok_or_else(|| format!("{kv}: erwartet SCHLÜSSEL=WERT"))?;
+                    eigene.insert(k.to_string(), v.to_string());
+                }
                 let w: Vec<f32> = lage.split(',').map(|v| v.parse().map_err(|_| format!("Ungültige Zahl in {lage}"))).collect::<Result<_, _>>()?;
                 if w.len() < 2 {
                     return Err(format!("{teil}: mindestens X und Y angeben"));
                 }
                 teile.push((
                     datei.into(),
-                    Placement { x: w[0], y: w[1], drehung: w.get(2).copied().unwrap_or(0.0), skalierung: w.get(3).copied().unwrap_or(1.0) },
+                    Placement::new(w[0], w[1], w.get(2).copied().unwrap_or(0.0), w.get(3).copied().unwrap_or(1.0)),
+                    eigene,
                 ));
             }
         }
@@ -180,16 +189,20 @@ fn cmd_platte(args: &[String]) -> Result<ExitCode, String> {
     if teile.is_empty() {
         return Err("Mindestens ein Modell angeben".into());
     }
-    let meshes: Vec<(String, mesh::Mesh, Placement)> = teile
+    let meshes: Vec<(String, mesh::Mesh)> = teile
         .iter()
-        .map(|(d, p)| {
+        .map(|(d, _, _)| {
             let m = mesh::load(d).map_err(|e| format!("{}: {e}", d.display()))?;
-            Ok((d.file_stem().unwrap_or_default().to_string_lossy().into_owned(), m, *p))
+            Ok((d.file_stem().unwrap_or_default().to_string_lossy().into_owned(), m))
         })
         .collect::<Result<_, String>>()?;
     std::fs::create_dir_all(&ausgabe).map_err(|e| e.to_string())?;
     let platte = ausgabe.join("platte.3mf");
-    let items: Vec<(&str, &mesh::Mesh, Placement)> = meshes.iter().map(|(n, m, p)| (n.as_str(), m, *p)).collect();
+    let items: Vec<mesh::PlateItem> = meshes
+        .iter()
+        .zip(&teile)
+        .map(|((n, m), (_, p, e))| mesh::PlateItem { name: n.as_str(), mesh: m, placement: *p, settings: e })
+        .collect();
     mesh::write_plate_3mf(&platte, &items).map_err(|e| e.to_string())?;
     let cli = match orca {
         Some(p) => OrcaCli::new(p),

@@ -4,9 +4,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { Lage, Schicht, TYP_FARBEN, TYP_NAMEN, Viewer } from "./viewer";
+import * as THREE from "three";
+import { Lage, Schicht, TYP_FARBEN, TYP_NAMEN, Viewer, Werkzeug, neueLage } from "./viewer";
 import {
-  Art, Basis, Einstellungsfenster, Katalog, KatalogEintrag, Profilstand, anzeigeWert, katalog, passende, schema,
+  Art, Basis, Einstellungsfenster, Katalog, KatalogEintrag, ObjektQuelle, Profilstand, anzeigeWert, katalog, orcaText, passende, schema,
 } from "./einstellungen";
 
 // ------------------------------------------------------------------ Typen
@@ -33,6 +34,8 @@ interface ModellInfo {
 
 interface PlattenObjekt extends ModellInfo {
   lage: Lage;
+  /** Eigene Orca-Einstellungen nur für dieses Objekt. */
+  einstellungen: Record<string, unknown>;
 }
 
 interface GcodeInfo {
@@ -371,7 +374,7 @@ async function zeigeEngine(): Promise<void> {
   }
 }
 
-// ------------------------------------------------------------------ 2 Modell
+// ------------------------------------------------------------------ 3 Modell
 
 function zeigeModelle(): void {
   const box = $("modelle");
@@ -383,14 +386,61 @@ function zeigeModelle(): void {
     box.append(p);
   }
   for (const o of objekte) {
-    const g = o.groesse.map((v) => v * o.lage.skalierung);
-    box.append(kachel(`${ICON_MODELL}<b>${esc(o.name)}</b><small>${zahl(g[0], 0)}×${zahl(g[1], 0)}×${zahl(g[2], 0)}</small>`, o.id === auswahl, () => waehle(o.id)));
+    const g = groesse(o);
+    const n = Object.keys(o.einstellungen).length;
+    const klein = `${zahl(g[0], 0)}×${zahl(g[1], 0)}×${zahl(g[2], 0)}`;
+    const marke = n ? `<em class="obz" title="${n} eigene Einstellung${n === 1 ? "" : "en"}">${n}</em>` : "";
+    const t = kachel(`${ICON_MODELL}<b>${esc(o.name)}</b>${marke}<small>${klein}</small>`, o.id === auswahl, () => waehle(o.id), n ? "chg" : "");
+    const gz = document.createElement("button");
+    gz.type = "button";
+    gz.className = "gear";
+    gz.title = "Einstellungen nur für dieses Objekt";
+    gz.innerHTML = ICON_ZAHNRAD;
+    gz.addEventListener("click", (e) => {
+      e.stopPropagation();
+      waehle(o.id);
+      oeffneObjektEinstellungen(o);
+    });
+    t.append(gz);
+    box.append(t);
   }
   box.append(kachel(`${ICON_PLUS}<b>Modell hinzufügen …</b>`, false, waehleDateien, "add"));
   $("k2n").textContent = objekte.length > 1 ? `${objekte.length} Modelle` : "";
   $("k2t").textContent = objekte.length === 1 ? objekte[0].name : "Modell";
   $("k2").classList.toggle("done", objekte.length > 0);
   $("leer").hidden = objekte.length > 0;
+}
+
+/** Größe des Modells in mm entlang seiner eigenen Achsen (wie Orcas Feld „Größe“). */
+function groesse(o: PlattenObjekt): [number, number, number] {
+  return [0, 1, 2].map((i) => o.groesse[i] * Math.abs(o.lage.s[i])) as [number, number, number];
+}
+
+function oeffneObjektEinstellungen(o: PlattenObjekt): void {
+  if (!stand || !fenster) return;
+  let merkeTimer = 0;
+  let gemerkt = false;
+  fenster.oeffneQuelle(
+    new ObjektQuelle(
+      stand,
+      () => o.name,
+      () => o.einstellungen,
+      (vorher) => {
+        // Eine zusammenhängende Bearbeitung ergibt einen Schritt für „Rückgängig“.
+        if (!gemerkt) {
+          const jetzt = o.einstellungen;
+          o.einstellungen = vorher;
+          merke();
+          o.einstellungen = jetzt;
+          gemerkt = true;
+        }
+        clearTimeout(merkeTimer);
+        merkeTimer = window.setTimeout(() => (gemerkt = false), 1500);
+        zeigeModelle();
+        verwerfeErgebnis();
+      },
+    ),
+  );
 }
 
 async function waehleDateien(): Promise<void> {
@@ -415,6 +465,7 @@ async function ladeDateien(pfade: string[]): Promise<void> {
     return;
   }
   status(`Lade ${modelle.length === 1 ? "Modell" : `${modelle.length} Modelle`} …`, "info");
+  merke();
   for (const pfad of modelle) {
     try {
       const info = await invoke<ModellInfo>("modell_laden", { pfad });
@@ -428,77 +479,84 @@ async function ladeDateien(pfade: string[]): Promise<void> {
   oeffneKarte("k2");
 }
 
-async function setzeAufPlatte(info: ModellInfo, vorlage?: Lage): Promise<void> {
-  const daten = await invoke<ArrayBuffer>("modell_geometrie", { id: info.id });
-  const lage: Lage = vorlage ? { ...vorlage } : { x: 0, y: 0, drehung: 0, skalierung: 1 };
-  const obj: PlattenObjekt = { ...info, lage };
-  objekte.push(obj);
-  viewer.fuegeModellHinzu(info.id, new Float32Array(daten), lage);
-  freiePosition(obj);
-  waehle(info.id);
-  zeigeModelle();
-  pruefePlatte();
-  verwerfeErgebnis();
+/** Geometrie je Modell (für Kopien und „Rückgängig“ nach dem Entfernen). */
+const geometrien = new Map<number, Float32Array>();
+
+async function geometrie(id: number): Promise<Float32Array> {
+  let g = geometrien.get(id);
+  if (!g) {
+    g = new Float32Array(await invoke<ArrayBuffer>("modell_geometrie", { id }));
+    geometrien.set(id, g);
+  }
+  return g;
 }
 
-/** Halbe Ausdehnung des gedrehten, skalierten Grundrisses. */
-function halbmass(o: PlattenObjekt): [number, number] {
-  const r = (o.lage.drehung * Math.PI) / 180;
-  const c = Math.abs(Math.cos(r));
-  const s = Math.abs(Math.sin(r));
-  const w = o.groesse[0] * o.lage.skalierung;
-  const d = o.groesse[1] * o.lage.skalierung;
-  return [(w * c + d * s) / 2, (w * s + d * c) / 2];
+async function setzeAufPlatte(info: ModellInfo, vorlage?: PlattenObjekt): Promise<void> {
+  const daten = await geometrie(info.id);
+  const lage: Lage = vorlage ? structuredClone(vorlage.lage) : neueLage();
+  const obj: PlattenObjekt = { ...info, lage, einstellungen: vorlage ? structuredClone(vorlage.einstellungen) : {} };
+  objekte.push(obj);
+  viewer.fuegeModellHinzu(info.id, daten, lage);
+  obj.lage = viewer.lage(info.id) ?? lage;
+  freiePosition(obj);
+  waehle(info.id);
+  nachAenderung();
+}
+
+/** Grundriss eines Modells relativ zu seiner Mitte (x, y): links, rechts, vorne, hinten. */
+function grundriss(o: PlattenObjekt): { l: number; r: number; v: number; h: number } {
+  const u = viewer.umriss(o.id);
+  if (!u) return { l: o.groesse[0] / 2, r: o.groesse[0] / 2, v: o.groesse[1] / 2, h: o.groesse[1] / 2 };
+  return { l: o.lage.x - u.min.x, r: u.max.x - o.lage.x, v: o.lage.y - u.min.y, h: u.max.y - o.lage.y };
+}
+
+function setzeXY(o: PlattenObjekt, x: number, y: number): void {
+  o.lage.x = Math.round(x * 10) / 10;
+  o.lage.y = Math.round(y * 10) / 10;
+  o.lage = viewer.setzeLage(o.id, o.lage) ?? o.lage;
 }
 
 /** Sucht spiralförmig um die Bettmitte einen freien Platz (5 mm Abstand). */
 function freiePosition(o: PlattenObjekt): void {
   const { w: bw, d: bd } = bettMass();
-  const [hw, hd] = halbmass(o);
-  const andere = objekte.filter((x) => x !== o);
+  const g = grundriss(o);
+  const andere = objekte.filter((x) => x !== o).map((q) => viewer.umriss(q.id));
   const abstand = 5;
   const frei = (cx: number, cy: number) =>
-    cx - hw >= 0 && cy - hd >= 0 && cx + hw <= bw && cy + hd <= bd &&
-    andere.every((q) => {
-      const [qw, qd] = halbmass(q);
-      return cx + hw + abstand <= q.lage.x - qw || cx - hw - abstand >= q.lage.x + qw || cy + hd + abstand <= q.lage.y - qd || cy - hd - abstand >= q.lage.y + qd;
-    });
+    cx - g.l >= 0 && cy - g.v >= 0 && cx + g.r <= bw && cy + g.h <= bd &&
+    andere.every((u) => !u || cx + g.r + abstand <= u.min.x || cx - g.l - abstand >= u.max.x || cy + g.h + abstand <= u.min.y || cy - g.v - abstand >= u.max.y);
   for (let r = 0; r < Math.max(bw, bd); r += 5) {
     const n = Math.max(1, Math.round((2 * Math.PI * r) / 5));
     for (let i = 0; i < n; i++) {
       const a = (i / n) * 2 * Math.PI;
-      const cx = bw / 2 + r * Math.cos(a);
-      const cy = bd / 2 + r * Math.sin(a);
-      if (frei(cx, cy)) {
-        o.lage.x = Math.round(cx * 10) / 10;
-        o.lage.y = Math.round(cy * 10) / 10;
-        viewer.setzeLage(o.id, o.lage);
-        return;
-      }
+      const cx = bw / 2 + (g.l - g.r) / 2 + r * Math.cos(a);
+      const cy = bd / 2 + (g.v - g.h) / 2 + r * Math.sin(a);
+      if (frei(cx, cy)) return setzeXY(o, cx, cy);
     }
   }
-  o.lage.x = bw / 2;
-  o.lage.y = bd / 2;
-  viewer.setzeLage(o.id, o.lage);
+  setzeXY(o, bw / 2, bd / 2);
 }
 
 /** Reihenweise anordnen und als Block auf dem Bett zentrieren. */
 function anordnen(): void {
   if (!objekte.length) return;
+  merke();
   const { w: bw, d: bd } = bettMass();
   const abstand = 5;
-  const sortiert = [...objekte].sort((a, b) => halbmass(b)[1] - halbmass(a)[1]);
+  const mass = new Map(objekte.map((o) => [o, grundriss(o)]));
+  const tiefe = (o: PlattenObjekt) => mass.get(o)!.v + mass.get(o)!.h;
+  const breite = (o: PlattenObjekt) => mass.get(o)!.l + mass.get(o)!.r;
+  const sortiert = [...objekte].sort((a, b) => tiefe(b) - tiefe(a));
   const reihen: { teile: PlattenObjekt[]; breite: number; tiefe: number }[] = [];
   let reihe = { teile: [] as PlattenObjekt[], breite: 0, tiefe: 0 };
   for (const o of sortiert) {
-    const [hw, hd] = halbmass(o);
-    const w = hw * 2;
+    const w = breite(o);
     if (reihe.teile.length && reihe.breite + abstand + w > bw) {
       reihen.push(reihe);
       reihe = { teile: [], breite: 0, tiefe: 0 };
     }
     reihe.breite += (reihe.teile.length ? abstand : 0) + w;
-    reihe.tiefe = Math.max(reihe.tiefe, hd * 2);
+    reihe.tiefe = Math.max(reihe.tiefe, tiefe(o));
     reihe.teile.push(o);
   }
   reihen.push(reihe);
@@ -506,13 +564,10 @@ function anordnen(): void {
   let y = bd / 2 + gesamtTiefe / 2;
   for (const r of reihen) {
     let x = bw / 2 - r.breite / 2;
-    const mitteY = y - r.tiefe / 2;
     for (const o of r.teile) {
-      const [hw] = halbmass(o);
-      o.lage.x = Math.round((x + hw) * 10) / 10;
-      o.lage.y = Math.round(mitteY * 10) / 10;
-      viewer.setzeLage(o.id, o.lage);
-      x += hw * 2 + abstand;
+      const g = mass.get(o)!;
+      setzeXY(o, x + g.l, y - r.tiefe / 2 + (g.v - g.h) / 2);
+      x += breite(o) + abstand;
     }
     y -= r.tiefe + abstand;
   }
@@ -539,23 +594,52 @@ function waehle(id: number | null): void {
   viewer.waehle(id);
   zeigeAuswahl();
   zeigeModelle();
+  // Ein offenes Objektfenster folgt der Auswahl.
+  if (fenster?.zeigt((q) => q instanceof ObjektQuelle)) {
+    const o = objekte.find((x) => x.id === id);
+    if (o) oeffneObjektEinstellungen(o);
+    else fenster.schliessen();
+  }
 }
+
+/** Drehung als Winkel um X, Y, Z (Grad, Reihenfolge XYZ). */
+function winkel(l: Lage): [number, number, number] {
+  const e = new THREE.Euler().setFromQuaternion(new THREE.Quaternion(...l.q), "XYZ");
+  const r = (v: number) => {
+    const g = Math.round(THREE.MathUtils.radToDeg(v) * 100) / 100;
+    return Math.abs(g) < 0.005 ? 0 : g;
+  };
+  return [r(e.x), r(e.y), r(e.z)];
+}
+
+let gleichmaessig = true;
 
 function zeigeAuswahl(): void {
   const o = objekte.find((x) => x.id === auswahl);
   $("epop").hidden = !o || modus !== "vorbereiten";
   for (const b of ["bRotL", "bRotR", "bDup", "bDel"]) $<HTMLButtonElement>(b).disabled = !o;
   $<HTMLButtonElement>("bArr").disabled = !objekte.length;
+  $<HTMLButtonElement>("bUndo").disabled = !rueck.length;
+  $<HTMLButtonElement>("bRedo").disabled = !vor.length;
   if (!o) return;
   $("eName").textContent = o.name;
-  const setze = (id: string, v: number) => {
+  const setze = (id: string, v: number | string) => {
     const el = $<HTMLInputElement>(id);
-    if (document.activeElement !== el) el.value = String(Math.round(v * 10) / 10);
+    if (document.activeElement !== el) el.value = typeof v === "number" ? String(Math.round(v * 100) / 100) : v;
   };
   setze("eX", o.lage.x);
   setze("eY", o.lage.y);
-  setze("eR", o.lage.drehung);
-  setze("eS", o.lage.skalierung * 100);
+  const w = winkel(o.lage);
+  setze("eRx", w[0]);
+  setze("eRy", w[1]);
+  setze("eRz", w[2]);
+  const g = groesse(o);
+  setze("eSx", g[0]);
+  setze("eSy", g[1]);
+  setze("eSz", g[2]);
+  const s = o.lage.s.map(Math.abs);
+  setze("eS", Math.abs(s[0] - s[1]) < 1e-6 && Math.abs(s[0] - s[2]) < 1e-6 ? s[0] * 100 : "");
+  $("eLock").setAttribute("aria-pressed", String(gleichmaessig));
   pruefePlatte();
 }
 
@@ -566,21 +650,31 @@ function nachAenderung(): void {
   verwerfeErgebnis();
 }
 
+/** Ändert die Lage des ausgewählten Modells (mit Schritt für „Rückgängig“). */
 function aendereAuswahl(f: (o: PlattenObjekt) => void): void {
   const o = objekte.find((x) => x.id === auswahl);
   if (!o || beschaeftigt) return;
+  merke();
   f(o);
-  o.lage.drehung = ((o.lage.drehung % 360) + 360) % 360;
-  viewer.setzeLage(o.id, o.lage);
+  o.lage = viewer.setzeLage(o.id, o.lage) ?? o.lage;
   nachAenderung();
+}
+
+/** Dreht um eine Achse des Druckers. */
+function dreheUm(achse: "x" | "y" | "z", grad: number): void {
+  aendereAuswahl((o) => {
+    const v = new THREE.Vector3(achse === "x" ? 1 : 0, achse === "y" ? 1 : 0, achse === "z" ? 1 : 0);
+    const q = new THREE.Quaternion(...o.lage.q).premultiply(new THREE.Quaternion().setFromAxisAngle(v, THREE.MathUtils.degToRad(grad)));
+    o.lage.q = [q.x, q.y, q.z, q.w];
+  });
 }
 
 function entferneAuswahl(): void {
   const o = objekte.find((x) => x.id === auswahl);
   if (!o || beschaeftigt) return;
+  merke();
   objekte = objekte.filter((x) => x !== o);
   viewer.entferneModell(o.id);
-  invoke("modell_entfernen", { id: o.id });
   waehle(objekte.length ? objekte[objekte.length - 1].id : null);
   nachAenderung();
 }
@@ -588,41 +682,160 @@ function entferneAuswahl(): void {
 async function kopiereAuswahl(): Promise<void> {
   const o = objekte.find((x) => x.id === auswahl);
   if (!o || beschaeftigt) return;
+  merke();
   const info = await invoke<ModellInfo>("modell_kopieren", { id: o.id });
-  await setzeAufPlatte(info, o.lage);
+  geometrien.set(info.id, await geometrie(o.id));
+  await setzeAufPlatte(info, o);
+}
+
+// ------------------------------------------------------------------ Rückgängig / Wiederholen
+
+const rueck: PlattenObjekt[][] = [];
+const vor: PlattenObjekt[][] = [];
+const kopie = (): PlattenObjekt[] => structuredClone(objekte);
+
+/** Merkt den Zustand vor einer Änderung. */
+function merke(): void {
+  rueck.push(kopie());
+  if (rueck.length > 100) rueck.shift();
+  vor.length = 0;
+  $<HTMLButtonElement>("bUndo").disabled = false;
+  $<HTMLButtonElement>("bRedo").disabled = true;
+}
+
+async function stelleHer(z: PlattenObjekt[]): Promise<void> {
+  const ids = new Set(z.map((o) => o.id));
+  for (const o of objekte) if (!ids.has(o.id)) viewer.entferneModell(o.id);
+  const vorhanden = new Set(objekte.map((o) => o.id));
+  for (const o of z) {
+    if (!vorhanden.has(o.id)) viewer.fuegeModellHinzu(o.id, await geometrie(o.id), o.lage);
+    else viewer.setzeLage(o.id, o.lage);
+  }
+  objekte = z;
+  waehle(auswahl !== null && ids.has(auswahl) ? auswahl : null);
+  nachAenderung();
+  fenster?.aktualisiere();
+}
+
+async function rueckgaengig(): Promise<void> {
+  const z = rueck.pop();
+  if (!z || beschaeftigt) return;
+  vor.push(kopie());
+  await stelleHer(z);
+}
+
+async function wiederholen(): Promise<void> {
+  const z = vor.pop();
+  if (!z || beschaeftigt) return;
+  rueck.push(kopie());
+  await stelleHer(z);
+}
+
+// ------------------------------------------------------------------ Werkzeuge & Felder
+
+let werkzeug: Werkzeug = null;
+
+function setzeWerkzeug(w: Werkzeug): void {
+  werkzeug = werkzeug === w ? null : w;
+  viewer.setzeWerkzeug(werkzeug);
+  for (const [id, x] of [["bMov", "verschieben"], ["bRot", "drehen"], ["bSkal", "skalieren"], ["bFl", "flaeche"]] as const) {
+    $(id).setAttribute("aria-pressed", String(werkzeug === x));
+  }
+  if (werkzeug === "flaeche") status("Auf Fläche legen: die Fläche anklicken, die unten liegen soll.", "info");
+  else if ($("status").textContent?.startsWith("Auf Fläche")) status("", "info");
 }
 
 viewer.onAuswahl = (id) => waehle(id);
-viewer.onVerschieben = (id, x, y) => {
+viewer.onLageStart = () => merke();
+viewer.onLage = (id, lage) => {
   const o = objekte.find((q) => q.id === id);
   if (!o) return;
-  o.lage.x = x;
-  o.lage.y = y;
+  o.lage = lage;
   zeigeAuswahl();
 };
-viewer.onVerschiebenEnde = () => nachAenderung();
+viewer.onLageEnde = () => {
+  nachAenderung();
+  if (werkzeug === "flaeche") setzeWerkzeug(null);
+};
 
-for (const [id, feld] of [["eX", "x"], ["eY", "y"], ["eR", "drehung"]] as const) {
+const zahlAus = (el: HTMLInputElement) => parseFloat(el.value.replace(",", "."));
+
+for (const [id, feld] of [["eX", "x"], ["eY", "y"]] as const) {
   $<HTMLInputElement>(id).addEventListener("change", (e) => {
-    const v = parseFloat((e.target as HTMLInputElement).value.replace(",", "."));
+    const v = zahlAus(e.target as HTMLInputElement);
     if (Number.isFinite(v)) aendereAuswahl((o) => (o.lage[feld] = v));
   });
 }
-$<HTMLInputElement>("eS").addEventListener("change", (e) => {
-  const v = parseFloat((e.target as HTMLInputElement).value.replace(",", "."));
-  if (Number.isFinite(v) && v > 0) aendereAuswahl((o) => (o.lage.skalierung = v / 100));
+for (const id of ["eRx", "eRy", "eRz"]) {
+  $<HTMLInputElement>(id).addEventListener("change", () => {
+    const w = ["eRx", "eRy", "eRz"].map((i) => zahlAus($<HTMLInputElement>(i)));
+    if (!w.every(Number.isFinite)) return;
+    aendereAuswahl((o) => {
+      const [a, b, c] = w.map((g) => THREE.MathUtils.degToRad(g));
+      const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(a, b, c, "XYZ"));
+      o.lage.q = [q.x, q.y, q.z, q.w];
+    });
+  });
+}
+["eSx", "eSy", "eSz"].forEach((id, i) => {
+  $<HTMLInputElement>(id).addEventListener("change", (e) => {
+    const v = zahlAus(e.target as HTMLInputElement);
+    if (!Number.isFinite(v) || v <= 0) return;
+    aendereAuswahl((o) => {
+      const alt = o.groesse[i] * Math.abs(o.lage.s[i]);
+      if (!alt) return;
+      const f = v / alt;
+      o.lage.s = o.lage.s.map((s, k) => (gleichmaessig || k === i ? s * f : s)) as Lage["s"];
+    });
+  });
 });
+$<HTMLInputElement>("eS").addEventListener("change", (e) => {
+  const v = zahlAus(e.target as HTMLInputElement);
+  if (Number.isFinite(v) && v > 0) aendereAuswahl((o) => (o.lage.s = o.lage.s.map((s) => (s < 0 ? -1 : 1) * (v / 100)) as Lage["s"]));
+});
+$("eLock").addEventListener("click", () => {
+  gleichmaessig = !gleichmaessig;
+  zeigeAuswahl();
+});
+for (const [id, i] of [["eMx", 0], ["eMy", 1], ["eMz", 2]] as const) {
+  $(id).addEventListener("click", () => aendereAuswahl((o) => (o.lage.s[i] = -o.lage.s[i])));
+}
+$("eReset").addEventListener("click", () => aendereAuswahl((o) => (o.lage = neueLage(o.lage.x, o.lage.y))));
+
 $("bAdd").addEventListener("click", waehleDateien);
-$("bRotL").addEventListener("click", () => aendereAuswahl((o) => (o.lage.drehung += 90)));
-$("bRotR").addEventListener("click", () => aendereAuswahl((o) => (o.lage.drehung -= 90)));
+$("bMov").addEventListener("click", () => setzeWerkzeug("verschieben"));
+$("bRot").addEventListener("click", () => setzeWerkzeug("drehen"));
+$("bSkal").addEventListener("click", () => setzeWerkzeug("skalieren"));
+$("bFl").addEventListener("click", () => setzeWerkzeug("flaeche"));
+$("bRotL").addEventListener("click", () => dreheUm("z", 90));
+$("bRotR").addEventListener("click", () => dreheUm("z", -90));
 $("bDup").addEventListener("click", kopiereAuswahl);
 $("bArr").addEventListener("click", () => !beschaeftigt && anordnen());
 $("bDel").addEventListener("click", entferneAuswahl);
+$("bUndo").addEventListener("click", rueckgaengig);
+$("bRedo").addEventListener("click", wiederholen);
 
 window.addEventListener("keydown", (e) => {
-  if ((e.target as HTMLElement).tagName === "INPUT") return;
-  if (e.key === "Delete" || e.key === "Backspace") entferneAuswahl();
-  else if (e.key === "Escape") waehle(null);
+  const ziel = e.target as HTMLElement;
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(ziel.tagName) || fenster?.el.contains(ziel)) return;
+  const strg = e.ctrlKey || e.metaKey;
+  const k = e.key.toLowerCase();
+  if (strg && k === "z" && !e.shiftKey) rueckgaengig();
+  else if (strg && ((k === "z" && e.shiftKey) || k === "y")) wiederholen();
+  else if (strg && (k === "d" || k === "v")) kopiereAuswahl();
+  else if (strg || modus !== "vorbereiten") return;
+  else if (e.key === "Delete" || e.key === "Backspace") entferneAuswahl();
+  else if (e.key === "Escape") {
+    if (werkzeug) setzeWerkzeug(null);
+    else waehle(null);
+  } else if (k === "m") setzeWerkzeug("verschieben");
+  else if (k === "r") setzeWerkzeug("drehen");
+  else if (k === "s") setzeWerkzeug("skalieren");
+  else if (k === "f") setzeWerkzeug("flaeche");
+  else if (k === "a") {
+    if (!beschaeftigt) anordnen();
+  } else return;
+  e.preventDefault();
 });
 
 // ------------------------------------------------------------------ Slicen
@@ -680,7 +893,11 @@ async function slicen(): Promise<void> {
   });
   try {
     const antwort = await invoke<SliceAntwort>("platte_slicen", {
-      objekte: objekte.map((o) => ({ id: o.id, platzierung: o.lage })),
+      objekte: objekte.map((o) => ({
+        id: o.id,
+        platzierung: { x: o.lage.x, y: o.lage.y, matrix: viewer.matrix3mf(o.id) },
+        einstellungen: Object.fromEntries(Object.entries(o.einstellungen).map(([k, v]) => [k, orcaText(v)])),
+      })),
       profil: p.pfad,
     });
     go.textContent = "Vorschau wird geladen …";
@@ -858,7 +1075,19 @@ async function start(): Promise<void> {
   if (startDateien.length && (await invoke<boolean>("test_autoslice"))) await slicen();
   const testFenster = await invoke<string | null>("test_fenster");
   if (testFenster === "drucker") druckerWahl.oeffne();
-  else if (testFenster) setTimeout(() => fenster?.oeffne(testFenster as Art), 1500);
+  else if (testFenster?.startsWith("objekt")) {
+    // Testschalter: erstes Objekt mit eigener Einstellung, gedreht, Objektfenster bzw. Griff offen.
+    setTimeout(() => {
+      const o = objekte[0];
+      if (!o) return;
+      o.einstellungen.wall_loops = "4";
+      dreheUm("x", 90);
+      if (testFenster === "objekt") oeffneObjektEinstellungen(o);
+      else if (testFenster === "objekt-slicen") slicen();
+      else setzeWerkzeug(testFenster.endsWith("drehen") ? "drehen" : "verschieben");
+      zeigeModelle();
+    }, 1500);
+  } else if (testFenster) setTimeout(() => fenster?.oeffne(testFenster as Art), 1500);
 
   const stage = $("stage");
   await getCurrentWebview().onDragDropEvent((e) => {
