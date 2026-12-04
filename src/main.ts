@@ -5,7 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import * as THREE from "three";
-import { Lage, Schicht, TEIL_FARBEN, TYP_FARBEN, TYP_NAMEN, TeilLage, TeilTyp, Viewer, Werkzeug, neueLage } from "./viewer";
+import { Farbschema, Lage, SCHEMA_NAMEN, Schicht, TEIL_FARBEN, TYP_FARBEN, TYP_NAMEN, TeilLage, TeilTyp, VERLAUF, Viewer, Werkzeug, neueLage } from "./viewer";
 import {
   Art, Basis, Einstellungsfenster, Katalog, KatalogEintrag, ObjektQuelle, Profilstand, alsText, anzeigeWert, katalog, orcaText, passende, schema,
 } from "./einstellungen";
@@ -1767,7 +1767,8 @@ async function wechslePlatte(i: number): Promise<void> {
   const e = ergebnisse.get(i);
   if (e) {
     try {
-      schichten = viewer.setzeVorschau(await invoke<ArrayBuffer>("gcode_vorschau", { pfad: e.gcode }));
+      ausgeblendeteTypen.clear();
+    schichten = viewer.setzeVorschau(await invoke<ArrayBuffer>("gcode_vorschau", { pfad: e.gcode }));
       ergebnis = e;
       zeigeErgebnis();
       $<HTMLButtonElement>("tVorschau").disabled = false;
@@ -2090,6 +2091,7 @@ async function slicen(): Promise<void> {
     });
     go.textContent = "Vorschau wird geladen …";
     const daten = await invoke<ArrayBuffer>("gcode_vorschau", { pfad: antwort.gcode });
+    ausgeblendeteTypen.clear();
     schichten = viewer.setzeVorschau(daten);
     ergebnis = antwort;
     ergebnisse.set(aktivePlatte, antwort);
@@ -2154,6 +2156,9 @@ function setzeModus(m: "vorbereiten" | "vorschau"): void {
     const ls = $<HTMLInputElement>("ls");
     ls.max = String(schichten.length - 1);
     ls.value = ls.max;
+    const lu = $<HTMLInputElement>("lu");
+    lu.max = ls.max;
+    lu.value = "0";
     $<HTMLInputElement>("hs").value = "1000";
     zeigeLegende();
     schichtGeaendert();
@@ -2164,30 +2169,99 @@ function setzeModus(m: "vorbereiten" | "vorschau"): void {
 
 function schichtGeaendert(): void {
   const ls = $<HTMLInputElement>("ls");
+  const lu = $<HTMLInputElement>("lu");
   const hs = $<HTMLInputElement>("hs");
-  const i = Number(ls.value);
+  const letzte = Math.max(0, schichten.length - 1);
+  let bis = Math.min(letzte, Math.max(0, Number(ls.value) || 0));
+  let von = Math.min(letzte, Math.max(0, Number(lu.value) || 0));
+  ls.value = String(bis);
+  lu.value = String(von);
+  if (von > bis) {
+    // Griffe dürfen sich nicht überholen: der bewegte schiebt den anderen.
+    if (document.activeElement === $("dhU")) bis = von;
+    else von = bis;
+    ls.value = String(bis);
+    lu.value = String(von);
+  }
   const anteil = Number(hs.value) / 1000;
-  viewer.zeigeBis(i, anteil);
-  ls.style.setProperty("--p", `${schichten.length > 1 ? (i / (schichten.length - 1)) * 100 : 100}%`);
+  viewer.zeigeBereich3(von, bis, anteil);
+  const n = Math.max(1, schichten.length - 1);
+  const po = schichten.length > 1 ? (bis / n) * 100 : 100;
+  const pu = schichten.length > 1 ? (von / n) * 100 : 0;
+  $("dhO").style.bottom = `${po}%`;
+  $("dhU").style.bottom = `${pu}%`;
+  $("drb").style.bottom = `${pu}%`;
+  $("drb").style.top = `${100 - po}%`;
   hs.style.setProperty("--p", `${anteil * 100}%`);
-  const l = schichten[i];
-  if (l) $("lbl").textContent = `Schicht ${i + 1} / ${schichten.length} · ${zahl(l.z, 2)} mm`;
+  const l = schichten[bis];
+  if (l) {
+    $("lbl").textContent = von > 0
+      ? `Schicht ${von + 1}–${bis + 1} / ${schichten.length} · ${zahl(schichten[von].z, 2)}–${zahl(l.z, 2)} mm`
+      : `Schicht ${bis + 1} / ${schichten.length} · ${zahl(l.z, 2)} mm`;
+  }
+}
+
+const ausgeblendeteTypen = new Set<number>();
+
+function zeit(s: number): string {
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sek = Math.round(s % 60);
+  return h ? `${h}:${String(m).padStart(2, "0")}:${String(sek).padStart(2, "0")}` : `${m}:${String(sek).padStart(2, "0")}`;
 }
 
 function zeigeLegende(): void {
-  const leg = $("leg");
-  leg.replaceChildren();
-  for (const t of viewer.vorhandeneTypen()) {
-    const s = document.createElement("span");
-    s.innerHTML = `<i style="background:${TYP_FARBEN[t]}"></i>${TYP_NAMEN[t]}`;
-    s.title = "Klicken zum Aus- oder Einblenden";
-    s.addEventListener("click", () => {
-      const aus = s.classList.toggle("aus");
-      viewer.schalteTyp(t, !aus);
-    });
-    leg.append(s);
+  const box = $("legInhalt");
+  box.replaceChildren();
+  const lg = viewer.legende();
+  if (!lg) return;
+  const gesamt = lg.typen.reduce((a, t) => a + t.zeit, 0) || 1;
+  if (lg.schema === "typ") {
+    const tab = document.createElement("div");
+    tab.className = "vlt";
+    for (const t of lg.typen) {
+      const aus = ausgeblendeteTypen.has(t.typ);
+      const i = document.createElement("i");
+      i.style.background = TYP_FARBEN[t.typ];
+      const n = document.createElement("span");
+      n.textContent = TYP_NAMEN[t.typ];
+      n.title = "Klicken zum Aus- oder Einblenden";
+      if (aus) n.className = "aus";
+      const z = document.createElement("em");
+      z.textContent = zeit(t.zeit);
+      const pz = document.createElement("b");
+      pz.textContent = `${Math.round((t.zeit / gesamt) * 100)} %`;
+      n.addEventListener("click", () => {
+        if (ausgeblendeteTypen.has(t.typ)) ausgeblendeteTypen.delete(t.typ);
+        else ausgeblendeteTypen.add(t.typ);
+        viewer.schalteTyp(t.typ, !ausgeblendeteTypen.has(t.typ));
+        zeigeLegende();
+      });
+      tab.append(i, n, z, pz);
+    }
+    box.append(tab);
+    const h = document.createElement("p");
+    h.className = "chint";
+    h.textContent = "Zeiten aus Länge und Geschwindigkeit geschätzt (ohne Beschleunigung).";
+    box.append(h);
+  } else {
+    const [name, einheit] = SCHEMA_NAMEN[lg.schema];
+    const v = document.createElement("div");
+    v.className = "vlv";
+    v.style.background = `linear-gradient(to right, ${VERLAUF.join(", ")})`;
+    const z = document.createElement("div");
+    z.className = "vlz";
+    const f = (x: number) => (lg.schema === "width" || lg.schema === "height" ? zahl(x, 2) : zahl(x, x < 10 ? 1 : 0));
+    z.innerHTML = `<span>${f(lg.min)} ${einheit}</span><span>${name}</span><span>${f(lg.max)} ${einheit}</span>`;
+    box.append(v, z);
   }
 }
+
+$<HTMLSelectElement>("schema").addEventListener("change", (e) => {
+  viewer.setzeFarbschema((e.target as HTMLSelectElement).value as Farbschema);
+  zeigeLegende();
+});
+$<HTMLInputElement>("travel").addEventListener("change", (e) => viewer.zeigeLeerfahrten((e.target as HTMLInputElement).checked));
 
 $("tVor").addEventListener("click", () => setzeModus("vorbereiten"));
 $("tVorschau").addEventListener("click", () => setzeModus("vorschau"));
@@ -2195,6 +2269,43 @@ $("ls").addEventListener("input", () => {
   $<HTMLInputElement>("hs").value = "1000";
   schichtGeaendert();
 });
+$("lu").addEventListener("input", schichtGeaendert);
+
+// Doppelregler für den Schichtbereich (eigene Griffe; WebKit zeichnet senkrechte Regler unzuverlässig).
+{
+  const bahn = $("dr");
+  const wert = (e: PointerEvent) => {
+    const r = bahn.getBoundingClientRect();
+    const t = 1 - (e.clientY - r.top) / r.height;
+    return Math.round(Math.min(1, Math.max(0, t)) * Math.max(0, schichten.length - 1));
+  };
+  const setze = (id: "ls" | "lu", v: number) => {
+    $<HTMLInputElement>(id).value = String(v);
+    if (id === "ls") $<HTMLInputElement>("hs").value = "1000";
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    $(id === "ls" ? "dhO" : "dhU").focus();
+    schichtGeaendert();
+  };
+  let zieht: "ls" | "lu" | null = null;
+  bahn.addEventListener("pointerdown", (e) => {
+    const v = wert(e);
+    const o = Number($<HTMLInputElement>("ls").value), u = Number($<HTMLInputElement>("lu").value);
+    // Griff anfassen oder den näheren zur Klickstelle holen.
+    zieht = e.target === $("dhU") ? "lu" : e.target === $("dhO") ? "ls" : Math.abs(v - u) < Math.abs(v - o) ? "lu" : "ls";
+    bahn.setPointerCapture(e.pointerId);
+    setze(zieht, v);
+  });
+  bahn.addEventListener("pointermove", (e) => zieht && setze(zieht, wert(e)));
+  const ende = () => (zieht = null);
+  bahn.addEventListener("pointerup", ende);
+  bahn.addEventListener("pointercancel", ende);
+  $("dhU").addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    e.preventDefault();
+    e.stopPropagation();
+    setze("lu", Math.max(0, Number($<HTMLInputElement>("lu").value) + (e.key === "ArrowUp" ? 1 : -1)));
+  });
+}
 $("hs").addEventListener("input", schichtGeaendert);
 window.addEventListener("keydown", (e) => {
   if (modus !== "vorschau" || (e.target as HTMLElement).tagName === "INPUT") return;
@@ -2265,7 +2376,21 @@ async function start(): Promise<void> {
   if (startDateien.length && (await invoke<boolean>("test_autoslice"))) await slicen();
   const testFenster = await invoke<string | null>("test_fenster");
   if (testFenster === "drucker") druckerWahl.oeffne();
-  else if (testFenster === "mehrfach") {
+  else if (testFenster?.startsWith("vorschau-")) {
+    setTimeout(async () => {
+      await slicen();
+      const sel = $<HTMLSelectElement>("schema");
+      sel.value = testFenster.slice(9);
+      sel.dispatchEvent(new Event("change"));
+      const tr = $<HTMLInputElement>("travel");
+      tr.checked = true;
+      tr.dispatchEvent(new Event("change"));
+      $<HTMLInputElement>("lu").value = String(Math.round(schichten.length * 0.3));
+      $<HTMLInputElement>("ls").value = String(Math.round(schichten.length * 0.55));
+      schichtGeaendert();
+      viewer.naheAnsicht();
+    }, 1500);
+  } else if (testFenster === "mehrfach") {
     setTimeout(async () => {
       document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true }));
       await kopiereAuswahl();

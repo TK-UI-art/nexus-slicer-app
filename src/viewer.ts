@@ -55,7 +55,86 @@ export interface Schicht {
   z: number;
   first: number;
   count: number;
+  tfirst: number;
+  tcount: number;
 }
+
+/** Wonach die Bahnen eingefärbt werden (wie Orcas Vorschau). */
+export type Farbschema = "typ" | "speed" | "flow" | "width" | "height" | "fan" | "temp" | "schicht";
+
+export const SCHEMA_NAMEN: Record<Farbschema, [string, string]> = {
+  typ: ["Linientyp", ""],
+  speed: ["Geschwindigkeit", "mm/s"],
+  flow: ["Volumenstrom", "mm³/s"],
+  width: ["Linienbreite", "mm"],
+  height: ["Schichthöhe", "mm"],
+  fan: ["Lüfter", "%"],
+  temp: ["Temperatur", "°C"],
+  schicht: ["Schichtzeit (geschätzt)", "s"],
+};
+
+/** Farbverlauf wie in Orca (blau → grün → gelb → rot). */
+export const VERLAUF = ["#0b2c7a", "#135985", "#1c8891", "#04d60f", "#aaf200", "#fcf903", "#f5ce0a", "#d16830", "#c2523c", "#942616"];
+
+export interface Vorschaudaten {
+  pos: Float32Array;
+  typen: Uint8Array;
+  speed: Float32Array;
+  width: Float32Array;
+  height: Float32Array;
+  flow: Float32Array;
+  temp: Float32Array;
+  fan: Uint8Array;
+  travel: Float32Array;
+}
+
+/** Bereich und Statistik eines Farbschemas für die Legende. */
+export interface Legende {
+  schema: Farbschema;
+  min: number;
+  max: number;
+  /** Je Linientyp: geschätzte Zeit (s) und Länge (mm). */
+  typen: { typ: number; zeit: number; laenge: number }[];
+}
+
+const BAHN_VS = `
+  attribute vec3 iA;
+  attribute vec3 iB;
+  attribute vec2 iWH;
+  attribute vec3 iFarbe;
+  attribute float iTyp;
+  uniform float uVersteckt[16];
+  uniform float uZmin;
+  varying vec3 vFarbe;
+  varying vec3 vNormale;
+  void main() {
+    vec3 d = iB - iA;
+    float len = length(d);
+    if (uVersteckt[int(iTyp + 0.5)] > 0.5 || iB.z < uZmin - 1e-4 || len < 1e-6) {
+      gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
+      return;
+    }
+    vec3 x = d / len;
+    vec3 y = abs(x.z) > 0.99 ? vec3(0.0, 1.0, 0.0) : normalize(cross(vec3(0.0, 0.0, 1.0), x));
+    vec3 z = cross(x, y);
+    // Enden um die halbe Breite verlängern, damit Ecken geschlossen wirken.
+    float w = iWH.x;
+    vec3 p = iA + x * ((position.x + 0.5) * (len + w) - 0.5 * w) + y * (position.y * w) + z * ((position.z - 0.5) * iWH.y);
+    vNormale = normalize(x * normal.x + y * normal.y + z * normal.z);
+    vFarbe = iFarbe;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+  }
+`;
+
+const BAHN_FS = `
+  varying vec3 vFarbe;
+  varying vec3 vNormale;
+  void main() {
+    vec3 l = normalize(vec3(-0.35, -0.6, 0.9));
+    float d = max(dot(normalize(vNormale), l), 0.0);
+    gl_FragColor = vec4(vFarbe * (0.42 + 0.62 * d), 1.0);
+  }
+`;
 
 interface ModellObjekt {
   mesh: THREE.Mesh;
@@ -80,11 +159,17 @@ export class Viewer {
   private bett = new THREE.Group();
   private modelle = new Map<number, ModellObjekt>();
   private vorschauGruppe = new THREE.Group();
-  private bahnen: THREE.LineSegments | null = null;
-  private bahnPositionen: Float32Array | null = null;
-  private bahnTypen: Uint8Array | null = null;
+  private bahnen: THREE.Mesh | null = null;
+  private bahnGeo: THREE.InstancedBufferGeometry | null = null;
+  private bahnMat: THREE.ShaderMaterial | null = null;
+  private leerfahrten: THREE.LineSegments | null = null;
+  private kopf: THREE.Mesh;
+  private daten: Vorschaudaten | null = null;
   private schichtenDaten: Schicht[] = [];
   private ausgeblendet = new Set<number>();
+  private schema: Farbschema = "typ";
+  private zeigeTravel = false;
+  private bereich = { von: 0, bis: 0, anteil: 1 };
   private renderGeplant = false;
   private ausgewaehlt: number | null = null;
   private ungueltig = new Set<number>();
@@ -199,6 +284,14 @@ export class Viewer {
     this.bereichKasten.renderOrder = 6;
     this.scene.add(this.bereichKasten);
 
+    // Düse: zeigt in der Vorschau die Stelle, bis zu der gedruckt ist.
+    const kegel = new THREE.ConeGeometry(1.2, 4, 16);
+    kegel.rotateX(-Math.PI / 2);
+    kegel.translate(0, 0, 2);
+    this.kopf = new THREE.Mesh(kegel, new THREE.MeshStandardMaterial({ color: "#69e84a", emissive: "#1d4a12" }));
+    this.kopf.visible = false;
+    this.vorschauGruppe.add(this.kopf);
+
     new ResizeObserver(() => this.groesse()).observe(canvas);
     canvas.addEventListener("pointerdown", (e) => this.druck(e));
     canvas.addEventListener("pointermove", (e) => this.bewegen(e));
@@ -282,6 +375,15 @@ export class Viewer {
     const abstand = Math.max(w, d) * 2.0;
     this.camera.position.set(w / 2, d / 2 - abstand * 0.72, abstand * 0.7);
     this.controls.target.copy(ziel);
+    this.controls.update();
+    this.render();
+  }
+
+  /** Testhilfe: Kamera nah an die Bettmitte. */
+  naheAnsicht(): void {
+    const { w, d } = this.bettMass;
+    this.camera.position.set(w / 2 - 40, d / 2 - 70, 75);
+    this.controls.target.set(w / 2, d / 2, 8);
     this.controls.update();
     this.render();
   }
@@ -936,92 +1038,293 @@ export class Viewer {
     this.render();
   }
 
-  /** Liest das Binärformat NXG1 aus dem Rust-Teil. Gibt die Schichten zurück. */
+  /** Liest das Binärformat NXG2 aus dem Rust-Teil. Gibt die Schichten zurück. */
   setzeVorschau(puffer: ArrayBuffer): Schicht[] {
     const dv = new DataView(puffer);
     const magic = String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3));
-    if (magic !== "NXG1") throw new Error("Unbekanntes Vorschauformat");
+    if (magic !== "NXG2") throw new Error("Unbekanntes Vorschauformat");
     const nl = dv.getUint32(4, true);
     const ns = dv.getUint32(8, true);
-    let o = 12;
+    const nt = dv.getUint32(12, true);
+    let o = 16;
     const schichten: Schicht[] = [];
-    for (let i = 0; i < nl; i++, o += 12) {
-      schichten.push({ z: dv.getFloat32(o, true), first: dv.getUint32(o + 4, true), count: dv.getUint32(o + 8, true) });
+    for (let i = 0; i < nl; i++, o += 20) {
+      schichten.push({
+        z: dv.getFloat32(o, true),
+        first: dv.getUint32(o + 4, true),
+        count: dv.getUint32(o + 8, true),
+        tfirst: dv.getUint32(o + 12, true),
+        tcount: dv.getUint32(o + 16, true),
+      });
     }
     const pos = new Float32Array(puffer.slice(o, o + ns * 24));
-    const typen = new Uint8Array(puffer.slice(o + ns * 24, o + ns * 25));
-
-    const farben = new Float32Array(ns * 6);
-    const palette = TYP_FARBEN.map((f) => new THREE.Color(f));
-    for (let i = 0; i < ns; i++) {
-      const c = palette[typen[i]] ?? palette[0];
-      farben.set([c.r, c.g, c.b, c.r, c.g, c.b], i * 6);
-    }
-    if (this.bahnen) {
-      this.vorschauGruppe.remove(this.bahnen);
-      this.bahnen.geometry.dispose();
-    }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute("position", new THREE.BufferAttribute(pos.slice(), 3));
-    g.setAttribute("color", new THREE.BufferAttribute(farben, 3));
-    this.bahnen = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ vertexColors: true }));
-    this.bahnen.frustumCulled = false;
-    this.vorschauGruppe.add(this.bahnen);
-    this.bahnPositionen = pos;
-    this.bahnTypen = typen;
+    o += ns * 24;
+    const typen = new Uint8Array(puffer.slice(o, o + ns));
+    o = Math.ceil((o + ns) / 4) * 4;
+    const f32 = () => {
+      const a = new Float32Array(puffer.slice(o, o + ns * 4));
+      o += ns * 4;
+      return a;
+    };
+    const speed = f32(), width = f32(), height = f32(), flow = f32(), temp = f32();
+    const fan = new Uint8Array(puffer.slice(o, o + ns));
+    o = Math.ceil((o + ns) / 4) * 4;
+    const travel = new Float32Array(puffer.slice(o, o + nt * 24));
+    this.daten = { pos, typen, speed, width, height, flow, temp, fan, travel };
     this.schichtenDaten = schichten;
     this.ausgeblendet.clear();
-    this.render();
+    this.baueBahnen();
+    this.bereich = { von: 0, bis: Math.max(0, schichten.length - 1), anteil: 1 };
+    this.aktualisiereBereich();
     return schichten;
   }
 
-  /** Zeigt Schichten 0..schicht; von der obersten nur den Anteil `anteil` (0–1). */
-  zeigeBis(schicht: number, anteil = 1): void {
-    if (!this.bahnen || !this.schichtenDaten.length) return;
-    const l = this.schichtenDaten[Math.max(0, Math.min(schicht, this.schichtenDaten.length - 1))];
-    const ende = l.first + Math.round(l.count * Math.max(0, Math.min(1, anteil)));
-    this.bahnen.geometry.setDrawRange(0, ende * 2);
-    this.render();
+  private baueBahnen(): void {
+    this.entferneBahnen();
+    const d = this.daten;
+    if (!d) return;
+    const ns = d.typen.length;
+    const box = new THREE.BoxGeometry(1, 1, 1);
+    const g = new THREE.InstancedBufferGeometry();
+    g.index = box.index;
+    g.setAttribute("position", box.getAttribute("position"));
+    g.setAttribute("normal", box.getAttribute("normal"));
+    const a = new Float32Array(ns * 3), b = new Float32Array(ns * 3), wh = new Float32Array(ns * 2), typ = new Float32Array(ns);
+    for (let i = 0; i < ns; i++) {
+      a.set(d.pos.subarray(i * 6, i * 6 + 3), i * 3);
+      b.set(d.pos.subarray(i * 6 + 3, i * 6 + 6), i * 3);
+      wh[i * 2] = d.width[i] > 0 ? d.width[i] : 0.4;
+      wh[i * 2 + 1] = d.height[i] > 0 ? d.height[i] : 0.2;
+      typ[i] = d.typen[i];
+    }
+    g.setAttribute("iA", new THREE.InstancedBufferAttribute(a, 3));
+    g.setAttribute("iB", new THREE.InstancedBufferAttribute(b, 3));
+    g.setAttribute("iWH", new THREE.InstancedBufferAttribute(wh, 2));
+    g.setAttribute("iTyp", new THREE.InstancedBufferAttribute(typ, 1));
+    g.setAttribute("iFarbe", new THREE.InstancedBufferAttribute(new Float32Array(ns * 3), 3));
+    g.instanceCount = ns;
+    this.bahnMat = new THREE.ShaderMaterial({
+      vertexShader: BAHN_VS,
+      fragmentShader: BAHN_FS,
+      uniforms: { uVersteckt: { value: new Array(16).fill(0) }, uZmin: { value: -1 } },
+    });
+    this.bahnGeo = g;
+    this.bahnen = new THREE.Mesh(g, this.bahnMat);
+    this.bahnen.frustumCulled = false;
+    this.vorschauGruppe.add(this.bahnen);
+    this.faerbeBahnen();
+    // Leerfahrten als dünne Linien
+    const tg = new THREE.BufferGeometry();
+    tg.setAttribute("position", new THREE.BufferAttribute(d.travel, 3));
+    this.leerfahrten = new THREE.LineSegments(tg, new THREE.LineBasicMaterial({ color: "#3b6fd6", transparent: true, opacity: 0.55 }));
+    this.leerfahrten.frustumCulled = false;
+    this.leerfahrten.visible = this.zeigeTravel;
+    this.vorschauGruppe.add(this.leerfahrten);
   }
 
-  /** Blendet einen Linientyp aus oder ein. */
-  schalteTyp(typ: number, sichtbar: boolean): void {
-    if (!this.bahnen || !this.bahnPositionen || !this.bahnTypen) return;
-    if (sichtbar) this.ausgeblendet.delete(typ);
-    else this.ausgeblendet.add(typ);
-    const attr = this.bahnen.geometry.getAttribute("position") as THREE.BufferAttribute;
-    const arr = attr.array as Float32Array;
-    const src = this.bahnPositionen;
-    for (let i = 0; i < this.bahnTypen.length; i++) {
-      const o = i * 6;
-      if (this.bahnTypen[i] !== typ) continue;
-      if (sichtbar) arr.set(src.subarray(o, o + 6), o);
-      else {
-        // Ausgeblendet: Segment auf einen Punkt zusammenziehen.
-        arr[o + 3] = arr[o];
-        arr[o + 4] = arr[o + 1];
-        arr[o + 5] = arr[o + 2];
+  private entferneBahnen(): void {
+    if (this.bahnen) {
+      this.vorschauGruppe.remove(this.bahnen);
+      this.bahnGeo?.dispose();
+      this.bahnMat?.dispose();
+      this.bahnen = null;
+      this.bahnGeo = null;
+      this.bahnMat = null;
+    }
+    if (this.leerfahrten) {
+      this.vorschauGruppe.remove(this.leerfahrten);
+      this.leerfahrten.geometry.dispose();
+      this.leerfahrten = null;
+    }
+  }
+
+  /** Werte des aktuellen Schemas je Bahn (null beim Linientyp). */
+  private werte(schema: Farbschema): Float32Array | Uint8Array | null {
+    const d = this.daten;
+    if (!d) return null;
+    switch (schema) {
+      case "speed": return d.speed;
+      case "flow": return d.flow;
+      case "width": return d.width;
+      case "height": return d.height;
+      case "fan": return d.fan;
+      case "temp": return d.temp;
+      case "schicht": {
+        // Geschätzte Schichtzeit (Summe Länge/Geschwindigkeit) für alle Bahnen der Schicht.
+        const r = new Float32Array(d.typen.length);
+        for (const l of this.schichtenDaten) {
+          let t = 0;
+          for (let i = l.first; i < l.first + l.count; i++) t += this.laenge(i) / Math.max(d.speed[i], 1);
+          r.fill(t, l.first, l.first + l.count);
+        }
+        return r;
+      }
+      default: return null;
+    }
+  }
+
+  private laenge(i: number): number {
+    const p = this.daten!.pos;
+    const o = i * 6;
+    return Math.hypot(p[o + 3] - p[o], p[o + 4] - p[o + 1], p[o + 5] - p[o + 2]);
+  }
+
+  /** Bereich der Werte für Farbverlauf und Legende: 2.–98. Perzentil der sichtbaren Bahnen
+   *  (nach Länge gewichtet), damit einzelne Ausreißer wie Spüllinien den Verlauf nicht flach machen. */
+  private spanne(w: Float32Array | Uint8Array): [number, number] {
+    const typen = this.daten!.typen;
+    const werte: [number, number][] = [];
+    let summe = 0;
+    for (let i = 0; i < w.length; i++) {
+      if (this.ausgeblendet.has(typen[i]) || typen[i] === 12 || typen[i] === 14) continue;
+      const v = w[i];
+      if (!(v > 0) && this.schema !== "fan") continue;
+      const l = this.laenge(i);
+      werte.push([v, l]);
+      summe += l;
+    }
+    if (!werte.length) return [0, 0];
+    werte.sort((a, b) => a[0] - b[0]);
+    const bei = (q: number) => {
+      let acc = 0;
+      for (const [v, l] of werte) {
+        acc += l;
+        if (acc >= q * summe) return v;
+      }
+      return werte[werte.length - 1][0];
+    };
+    return [bei(0.02), bei(0.98)];
+  }
+
+  private faerbeBahnen(): void {
+    const d = this.daten;
+    const g = this.bahnGeo;
+    if (!d || !g) return;
+    const attr = g.getAttribute("iFarbe") as THREE.InstancedBufferAttribute;
+    const f = attr.array as Float32Array;
+    const ns = d.typen.length;
+    const w = this.werte(this.schema);
+    if (!w) {
+      const palette = TYP_FARBEN.map((c) => new THREE.Color(c));
+      for (let i = 0; i < ns; i++) {
+        const c = palette[d.typen[i]] ?? palette[0];
+        f[i * 3] = c.r;
+        f[i * 3 + 1] = c.g;
+        f[i * 3 + 2] = c.b;
+      }
+    } else {
+      const [min, max] = this.spanne(w);
+      const stufen = VERLAUF.map((c) => new THREE.Color(c));
+      const c = new THREE.Color();
+      for (let i = 0; i < ns; i++) {
+        const t = max > min ? Math.min(1, Math.max(0, (w[i] - min) / (max - min))) : 0.5;
+        const x = t * (stufen.length - 1);
+        const k = Math.min(stufen.length - 2, Math.floor(x));
+        c.copy(stufen[k]).lerp(stufen[k + 1], x - k);
+        f[i * 3] = c.r;
+        f[i * 3 + 1] = c.g;
+        f[i * 3 + 2] = c.b;
       }
     }
     attr.needsUpdate = true;
     this.render();
   }
 
+  setzeFarbschema(s: Farbschema): void {
+    this.schema = s;
+    this.faerbeBahnen();
+  }
+
+  /** Daten für die Legende: Wertebereich und Zeit/Länge je Linientyp. */
+  legende(): Legende | null {
+    const d = this.daten;
+    if (!d) return null;
+    const w = this.werte(this.schema);
+    const [min, max] = w ? this.spanne(w) : [0, 0];
+    const je = new Map<number, { zeit: number; laenge: number }>();
+    for (let i = 0; i < d.typen.length; i++) {
+      const l = this.laenge(i);
+      const e = je.get(d.typen[i]) ?? { zeit: 0, laenge: 0 };
+      e.laenge += l;
+      e.zeit += l / Math.max(d.speed[i], 1);
+      je.set(d.typen[i], e);
+    }
+    return {
+      schema: this.schema,
+      min,
+      max,
+      typen: [...je].sort((a, b) => a[0] - b[0]).map(([typ, e]) => ({ typ, ...e })),
+    };
+  }
+
+  /** Zeigt Schichten `von`..`bis`; von der obersten nur den Anteil `anteil` (0–1). */
+  zeigeBereich3(von: number, bis: number, anteil = 1): void {
+    this.bereich = { von, bis, anteil };
+    this.aktualisiereBereich();
+  }
+
+  /** Zeigt Schichten 0..schicht; von der obersten nur den Anteil `anteil` (0–1). */
+  zeigeBis(schicht: number, anteil = 1): void {
+    this.bereich = { ...this.bereich, bis: schicht, anteil };
+    this.aktualisiereBereich();
+  }
+
+  private aktualisiereBereich(): void {
+    if (!this.bahnGeo || !this.bahnMat || !this.schichtenDaten.length) return;
+    const n = this.schichtenDaten.length;
+    const bis = Math.max(0, Math.min(this.bereich.bis, n - 1));
+    const von = Math.max(0, Math.min(this.bereich.von, bis));
+    const l = this.schichtenDaten[bis];
+    const ende = l.first + Math.round(l.count * Math.max(0, Math.min(1, this.bereich.anteil)));
+    this.bahnGeo.instanceCount = ende;
+    // Untere Grenze: alles unterhalb der Oberkante der Schicht „von“ ausblenden.
+    this.bahnMat.uniforms.uZmin.value = von > 0 ? this.schichtenDaten[von].z : -1;
+    if (this.leerfahrten) {
+      const tl = this.schichtenDaten[bis];
+      const tvon = this.schichtenDaten[von].tfirst;
+      const tende = this.bereich.anteil >= 1 ? tl.tfirst + tl.tcount : tl.tfirst;
+      this.leerfahrten.geometry.setDrawRange(tvon * 2, Math.max(0, tende - tvon) * 2);
+    }
+    // Düse am Ende der zuletzt gezeigten Bahn
+    const d = this.daten;
+    if (d && ende > 0) {
+      const o = (ende - 1) * 6;
+      this.kopf.position.set(d.pos[o + 3], d.pos[o + 4], d.pos[o + 5]);
+      this.kopf.visible = this.bereich.anteil < 1;
+    } else this.kopf.visible = false;
+    this.render();
+  }
+
+  zeigeLeerfahrten(an: boolean): void {
+    this.zeigeTravel = an;
+    if (this.leerfahrten) this.leerfahrten.visible = an;
+    this.render();
+  }
+
+  /** Blendet einen Linientyp aus oder ein. */
+  schalteTyp(typ: number, sichtbar: boolean): void {
+    if (sichtbar) this.ausgeblendet.delete(typ);
+    else this.ausgeblendet.add(typ);
+    if (this.bahnMat) {
+      const v = this.bahnMat.uniforms.uVersteckt.value as number[];
+      for (let i = 0; i < 16; i++) v[i] = this.ausgeblendet.has(i) ? 1 : 0;
+    }
+    // Der Farbverlauf richtet sich nach den sichtbaren Bahnen.
+    if (this.schema !== "typ") this.faerbeBahnen();
+    this.render();
+  }
+
   vorhandeneTypen(): number[] {
-    if (!this.bahnTypen) return [];
+    if (!this.daten) return [];
     const s = new Set<number>();
-    for (const t of this.bahnTypen) s.add(t);
+    for (const t of this.daten.typen) s.add(t);
     return [...s].sort((a, b) => a - b);
   }
 
   leereVorschau(): void {
-    if (this.bahnen) {
-      this.vorschauGruppe.remove(this.bahnen);
-      this.bahnen.geometry.dispose();
-      this.bahnen = null;
-    }
-    this.bahnPositionen = null;
-    this.bahnTypen = null;
+    this.entferneBahnen();
+    this.daten = null;
+    this.kopf.visible = false;
     this.schichtenDaten = [];
     this.render();
   }

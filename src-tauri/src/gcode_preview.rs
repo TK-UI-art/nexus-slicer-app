@@ -49,6 +49,25 @@ pub struct Layer {
     /// Index des ersten Segments dieser Schicht.
     pub first: u32,
     pub count: u32,
+    /// Leerfahrten dieser Schicht (Index und Anzahl in `travel`).
+    pub tfirst: u32,
+    pub tcount: u32,
+}
+
+/// Eigenschaften einer Extrusionsbahn für die Farbschemata der Vorschau.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Bahn {
+    /// mm/s
+    pub speed: f32,
+    /// Linienbreite und Schichthöhe in mm (aus Orcas Kommentaren).
+    pub width: f32,
+    pub height: f32,
+    /// Volumenstrom in mm³/s (aus E und Filamentdurchmesser).
+    pub flow: f32,
+    /// Bauteillüfter 0–100 %.
+    pub fan: u8,
+    /// Düsentemperatur °C.
+    pub temp: f32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -69,6 +88,9 @@ pub struct Preview {
     /// Je Segment: x1, y1, z1, x2, y2, z2.
     pub segs: Vec<[f32; 6]>,
     pub types: Vec<u8>,
+    pub bahnen: Vec<Bahn>,
+    /// Leerfahrten (ohne Extrusion), x1, y1, z1, x2, y2, z2.
+    pub travel: Vec<[f32; 6]>,
     pub info: GcodeInfo,
 }
 
@@ -170,6 +192,14 @@ pub fn parse(text: &str) -> Preview {
     let mut have_model = false;
     let mut min = [f32::MAX; 3];
     let mut max = [f32::MIN; 3];
+    // Zustand für die Bahneigenschaften
+    let mut feed = 0f64; // mm/min
+    let mut width = 0.4f32;
+    let mut height = 0.2f32;
+    let mut fan = 0u8;
+    let mut temp = 0f32;
+    let mut filament_flaeche = std::f64::consts::PI * 0.875 * 0.875;
+    let mut offene_travel: Vec<[f32; 6]> = Vec::new();
 
     for raw in text.lines() {
         let line = raw.trim();
@@ -182,6 +212,14 @@ pub fn parse(text: &str) -> Preview {
                 pending_layer = true;
             } else if let Some(t) = line.strip_prefix(";TYPE:").or_else(|| line.strip_prefix("; FEATURE:")) {
                 ty = type_code(t);
+            } else if let Some(v) = line.strip_prefix("; LINE_WIDTH:").or_else(|| line.strip_prefix(";WIDTH:")) {
+                width = v.trim().parse().unwrap_or(width);
+            } else if let Some(v) = line.strip_prefix("; LAYER_HEIGHT:").or_else(|| line.strip_prefix(";HEIGHT:")) {
+                height = v.trim().parse().unwrap_or(height);
+            } else if let Some(v) = comment_value(line, "filament_diameter") {
+                if let Some(d) = v.split(',').next().and_then(|x| x.trim().parse::<f64>().ok()) {
+                    filament_flaeche = std::f64::consts::PI * d * d / 4.0;
+                }
             } else if let Some(v) = comment_value(line, "estimated printing time (normal mode)") {
                 p.info.druckzeit = Some(v.to_string());
                 p.info.druckzeit_s = parse_duration(v);
@@ -209,6 +247,18 @@ pub fn parse(text: &str) -> Preview {
             "G91" => abs_xyz = false,
             "M82" => abs_e = true,
             "M83" => abs_e = false,
+            "M106" => {
+                // Bambu: P1 = Bauteillüfter; P2/P3 = Hilfs-/Gehäuselüfter (nicht anzeigen).
+                if param(&words, 'P').is_none_or(|p| p as i64 == 0 || p as i64 == 1) {
+                    fan = (param(&words, 'S').unwrap_or(255.0) / 255.0 * 100.0).round().clamp(0.0, 100.0) as u8;
+                }
+            }
+            "M107" => fan = 0,
+            "M104" | "M109" => {
+                if let Some(t) = param(&words, 'S') {
+                    temp = t as f32;
+                }
+            }
             "G92" => {
                 if let Some(v) = param(&words, 'E') {
                     e = v;
@@ -218,6 +268,9 @@ pub fn parse(text: &str) -> Preview {
                 }
             }
             "G0" | "G1" | "G2" | "G3" => {
+                if let Some(f) = param(&words, 'F') {
+                    feed = f;
+                }
                 let nx = param(&words, 'X').map(|v| if abs_xyz { v } else { x + v }).unwrap_or(x);
                 let ny = param(&words, 'Y').map(|v| if abs_xyz { v } else { y + v }).unwrap_or(y);
                 let nz = param(&words, 'Z').map(|v| if abs_xyz { v } else { z + v }).unwrap_or(z);
@@ -247,10 +300,28 @@ pub fn parse(text: &str) -> Preview {
                         Some(lz) => (zf - lz).abs() > 1e-4,
                     };
                     if new_layer {
-                        p.layers.push(Layer { z: zf, first: p.segs.len() as u32, count: 0 });
+                        // Leerfahrten vor der ersten Bahn der Schicht gehören zur neuen Schicht.
+                        let tfirst = p.travel.len() as u32;
+                        p.travel.append(&mut offene_travel);
+                        p.layers.push(Layer { z: zf, first: p.segs.len() as u32, count: 0, tfirst, tcount: p.travel.len() as u32 - tfirst });
                         layer_z = Some(zf);
                         pending_layer = false;
+                    } else if !offene_travel.is_empty() {
+                        p.travel.append(&mut offene_travel);
+                        if let Some(l) = p.layers.last_mut() {
+                            l.tcount = p.travel.len() as u32 - l.tfirst;
+                        }
                     }
+                    // Länge des ganzen Befehls (Bogen: Summe der Stücke) für Geschwindigkeit und Volumenstrom.
+                    let mut gesamt = 0f64;
+                    let (mut qx, mut qy, mut qz) = (x, y, z);
+                    for &(bx, by, bz) in &punkte {
+                        gesamt += ((bx - qx).powi(2) + (by - qy).powi(2) + (bz - qz).powi(2)).sqrt();
+                        (qx, qy, qz) = (bx, by, bz);
+                    }
+                    let v = (feed / 60.0) as f32;
+                    let flow = if gesamt > 1e-9 && feed > 0.0 { (de * filament_flaeche / (gesamt / (feed / 60.0))) as f32 } else { 0.0 };
+                    let bahn = Bahn { speed: v, width, height, flow, fan, temp };
                     let (mut ax, mut ay, mut az) = (x, y, z);
                     for &(bx, by, bz) in &punkte {
                         let seg = [ax as f32, ay as f32, az as f32, bx as f32, by as f32, bz as f32];
@@ -264,11 +335,15 @@ pub fn parse(text: &str) -> Preview {
                         }
                         p.segs.push(seg);
                         p.types.push(ty);
+                        p.bahnen.push(bahn);
                         if let Some(l) = p.layers.last_mut() {
                             l.count += 1;
                         }
                         (ax, ay, az) = (bx, by, bz);
                     }
+                } else if de <= 1e-9 && moved_xy && layer_z.is_some() {
+                    // Leerfahrt (nur innerhalb des Drucks, nicht Start-/Endcode vor der ersten Schicht)
+                    offene_travel.push([x as f32, y as f32, z as f32, nx as f32, ny as f32, nz as f32]);
                 }
                 x = nx;
                 y = ny;
@@ -287,17 +362,23 @@ pub fn parse(text: &str) -> Preview {
 
 impl Preview {
     /// Binärformat für die Oberfläche (Little Endian):
-    /// `"NXG1"`, u32 Schichten, u32 Segmente, je Schicht (f32 z, u32 erstes, u32 Anzahl),
-    /// je Segment 6 × f32, danach je Segment ein u8 Linientyp.
+    /// `"NXG2"`, u32 Schichten, u32 Segmente, u32 Leerfahrten,
+    /// je Schicht (f32 z, u32 erstes, u32 Anzahl, u32 erste Leerfahrt, u32 Anzahl Leerfahrten),
+    /// je Segment 6 × f32, je Segment u8 Linientyp, danach je Segment f32 Geschwindigkeit, f32 Breite,
+    /// f32 Höhe, f32 Volumenstrom, f32 Temperatur, je Segment u8 Lüfter, je Leerfahrt 6 × f32.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(12 + self.layers.len() * 12 + self.segs.len() * 25);
-        b.extend_from_slice(b"NXG1");
+        let ns = self.segs.len();
+        let mut b = Vec::with_capacity(16 + self.layers.len() * 20 + ns * 46 + self.travel.len() * 24);
+        b.extend_from_slice(b"NXG2");
         b.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
-        b.extend_from_slice(&(self.segs.len() as u32).to_le_bytes());
+        b.extend_from_slice(&(ns as u32).to_le_bytes());
+        b.extend_from_slice(&(self.travel.len() as u32).to_le_bytes());
         for l in &self.layers {
             b.extend_from_slice(&l.z.to_le_bytes());
             b.extend_from_slice(&l.first.to_le_bytes());
             b.extend_from_slice(&l.count.to_le_bytes());
+            b.extend_from_slice(&l.tfirst.to_le_bytes());
+            b.extend_from_slice(&l.tcount.to_le_bytes());
         }
         for s in &self.segs {
             for v in s {
@@ -305,6 +386,27 @@ impl Preview {
             }
         }
         b.extend_from_slice(&self.types);
+        // Auf 4 Byte ausrichten, damit die Oberfläche Float32Arrays direkt anlegen kann.
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        let leer = Bahn::default();
+        for f in [|x: &Bahn| x.speed, |x: &Bahn| x.width, |x: &Bahn| x.height, |x: &Bahn| x.flow, |x: &Bahn| x.temp] {
+            for i in 0..ns {
+                b.extend_from_slice(&f(self.bahnen.get(i).unwrap_or(&leer)).to_le_bytes());
+            }
+        }
+        for i in 0..ns {
+            b.push(self.bahnen.get(i).map(|x| x.fan).unwrap_or(0));
+        }
+        while b.len() % 4 != 0 {
+            b.push(0);
+        }
+        for t in &self.travel {
+            for v in t {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+        }
         b
     }
 }
@@ -312,6 +414,22 @@ impl Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bahneigenschaften() {
+        let g = "; filament_diameter = 1.75\nG90\nM83\nM104 S215\nM106 S127\n;LAYER_CHANGE\n; LINE_WIDTH: 0.45\n; LAYER_HEIGHT: 0.2\nG1 X0 Y0 Z0.2 F3000\nG1 X10 Y0 E0.5 F1200\nG1 X10 Y10 F6000\nG1 X20 Y10 E0.5 F600\n";
+        let p = parse(g);
+        assert_eq!(p.segs.len(), 2);
+        let b = p.bahnen[0];
+        assert!((b.speed - 20.0).abs() < 1e-4 && (b.width - 0.45).abs() < 1e-6 && (b.height - 0.2).abs() < 1e-6);
+        assert_eq!((b.fan, b.temp), (50, 215.0));
+        // 0,5 mm Filament (Ø 1,75) auf 10 mm bei 20 mm/s → 1,2026 mm³ in 0,5 s
+        assert!((b.flow - 2.405).abs() < 0.01, "{}", b.flow);
+        assert!((p.bahnen[1].speed - 10.0).abs() < 1e-4);
+        assert_eq!(p.travel.len(), 1);
+        assert_eq!(p.travel[0], [10.0, 0.0, 0.2, 10.0, 10.0, 0.2]);
+        assert_eq!(p.layers[0].tcount, 1);
+    }
 
     #[test]
     fn boegen_werden_zerlegt() {
@@ -364,11 +482,12 @@ G2 X35 Y30 I5 J0 E0.3
     fn schichten_und_typen() {
         let p = parse(SAMPLE);
         assert_eq!(p.layers.len(), 2);
-        assert_eq!(p.layers[0], Layer { z: 0.2, first: 0, count: 2 });
+        assert_eq!((p.layers[0].z, p.layers[0].first, p.layers[0].count), (0.2, 0, 2));
         // Schicht 2 enthält einen Bogen (G2), der in viele kurze Stücke zerlegt wird.
         let n = p.segs.len() as u32;
         assert!(n > 4);
-        assert_eq!(p.layers[1], Layer { z: 0.4, first: 2, count: n - 2 });
+        assert_eq!((p.layers[1].z, p.layers[1].first, p.layers[1].count), (0.4, 2, n - 2));
+        assert_eq!(p.bahnen.len(), p.segs.len());
         assert_eq!(&p.types[..3], &[12, 1, 4]);
         assert!(p.types[3..].iter().all(|&t| t == 4));
         assert_eq!(p.segs[0], [10.0, 10.0, 0.2, 20.0, 10.0, 0.2]);
@@ -418,10 +537,13 @@ G2 X35 Y30 I5 J0 E0.3
     fn binaerformat() {
         let p = parse(SAMPLE);
         let b = p.to_bytes();
-        assert_eq!(&b[0..4], b"NXG1");
+        assert_eq!(&b[0..4], b"NXG2");
         assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 2);
         let n = p.segs.len();
+        let t = p.travel.len();
         assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize, n);
-        assert_eq!(b.len(), 12 + 2 * 12 + n * 24 + n);
+        assert_eq!(u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize, t);
+        let pad = |x: usize| x.div_ceil(4) * 4;
+        assert_eq!(b.len(), pad(pad(16 + 2 * 20 + n * 24 + n) + n * 20 + n) + t * 24);
     }
 }

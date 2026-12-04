@@ -157,9 +157,19 @@
         </div>
 
         <!-- Vorschau -->
-        <div class="layer" id="lw" hidden><input id="ls" type="range" min="0" max="0" value="0" aria-label="Schicht"></div>
+        <div class="layer" id="lw" hidden>
+          <input id="ls" type="number" min="0" max="0" value="0" hidden><input id="lu" type="number" min="0" max="0" value="0" hidden>
+          <div class="dr" id="dr"><div class="drb" id="drb"></div><div class="drh" id="dhO" role="slider" tabindex="0" aria-label="Oberste Schicht"></div><div class="drh u" id="dhU" role="slider" tabindex="0" aria-label="Unterste Schicht"></div></div>
+        </div>
         <div class="hw" id="hw" hidden><input id="hs" type="range" min="0" max="1000" value="1000" aria-label="Fortschritt innerhalb der Schicht"></div>
-        <div class="leg" id="leg" hidden></div>
+        <div class="vleg" id="leg" hidden>
+          <div class="vlk"><select id="schema" aria-label="Einfärben nach">
+            <option value="typ">Linientyp</option><option value="speed">Geschwindigkeit</option><option value="flow">Volumenstrom</option>
+            <option value="width">Linienbreite</option><option value="height">Schichthöhe</option><option value="schicht">Schichtzeit</option>
+            <option value="fan">Lüfter</option><option value="temp">Temperatur</option>
+          </select><label class="cb"><input type="checkbox" id="travel"> Leerfahrten</label></div>
+          <div id="legInhalt"></div>
+        </div>
       </div>
     </main>
     <script type="module" src="/src/main.ts"></script>
