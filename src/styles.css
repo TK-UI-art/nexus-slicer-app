@@ -213,6 +213,17 @@ aside > .go, aside > .subgo { pointer-events: auto; }
 #vQ::-webkit-slider-runnable-track { height: 6px; border-radius: 4px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); }
 #vQ::-webkit-slider-thumb { -webkit-appearance: none; width: 14px; height: 14px; margin-top: -4px; border-radius: 50%; background: var(--acc); border: 0; box-shadow: 0 0 0 1px rgba(0,0,0,.12), 0 1px 2px rgba(0,0,0,.2); }
 .tile.bereich .tfarbe { background: #4aa8e8; }
+.ptabs { position: absolute; left: 362px; top: 62px; z-index: 2; display: flex; gap: 4px; flex-wrap: wrap; max-width: calc(100% - 700px); }
+.ptab { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 6px; padding: 5px 12px; border-radius: 999px; background: var(--card); box-shadow: 0 0 0 1px var(--line), 0 1px 3px rgba(0,0,0,.1); font-size: 12px; cursor: pointer; color: var(--ink); }
+.ptab small { color: var(--mute); font-size: 11px; }
+.ptab i { font-style: normal; color: #2f8a1a; }
+.ptab[aria-pressed="true"] { background: var(--acc); color: #111; }
+.ptab[aria-pressed="true"] small { color: #224; }
+.ptab.neu { padding: 5px 10px; }
+.ptab.alle { margin-left: 6px; }
+.ptab:hover { box-shadow: 0 0 0 1.5px var(--acc); }
+#ePlz[hidden] + select { display: none; }
+.epop select.w4 { grid-column: span 4; font: inherit; font-size: 12px; border: 1px solid var(--line); border-radius: 6px; padding: 2px 4px; background: transparent; color: var(--ink); }
 .pknopf { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }
 .pknopf .sbtn { width: 100%; }
 #eZl[hidden] { display: flex; visibility: hidden; }

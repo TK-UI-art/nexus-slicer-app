@@ -92,7 +92,11 @@ export class Viewer {
   private modus: "vorbereiten" | "vorschau" = "vorbereiten";
   private raycaster = new THREE.Raycaster();
   private ebene = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
-  private ziehen: { id: number; start: THREE.Vector3; x0: number; y0: number; bewegt: boolean } | null = null;
+  private ziehen: { id: number; start: THREE.Vector3; x0: number; y0: number; bewegt: boolean; mit: { id: number; x0: number; y0: number }[] } | null = null;
+  /** Weitere ausgewählte Objekte (Mehrfachauswahl, ohne das Hauptobjekt). */
+  private mehr = new Set<number>();
+  /** Nur diese Objekte zeigen (aktive Platte); null = alle. */
+  private sichtbar: Set<number> | null = null;
   private druckPunkt: { x: number; y: number } | null = null;
   private gizmo: TransformControls;
   private werkzeug: Werkzeug = null;
@@ -112,8 +116,8 @@ export class Viewer {
   onMalStart: () => void = () => {};
   onMalEnde: () => void = () => {};
 
-  /** Wird bei Auswahl (oder Abwahl mit null) aufgerufen; `teil` = angeklicktes Teil. */
-  onAuswahl: (id: number | null, teil: number | null) => void = () => {};
+  /** Wird bei Auswahl (oder Abwahl mit null) aufgerufen; `teil` = angeklicktes Teil, `umschalt` = Mehrfachauswahl. */
+  onAuswahl: (id: number | null, teil: number | null, umschalt?: boolean) => void = () => {};
   /** Schneiden: Klick auf ein Modell setzt die Schnitthöhe. */
   onSchnittHoehe: (z: number) => void = () => {};
   /** Während ein Teil mit dem Griff bewegt wird. */
@@ -299,6 +303,7 @@ export class Viewer {
     g.computeBoundingBox();
     const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ roughness: 0.7, metalness: 0.05, side: THREE.DoubleSide }));
     m.userData.id = id;
+    m.visible = this.modus === "vorbereiten" && (!this.sichtbar || this.sichtbar.has(id));
     this.scene.add(m);
     this.modelle.set(id, { mesh: m, hz });
     this.setzeLage(id, lage);
@@ -469,7 +474,8 @@ export class Viewer {
     return { min: box.min, max: box.max };
   }
 
-  waehle(id: number | null, teil: number | null = null): void {
+  waehle(id: number | null, teil: number | null = null, mehr: Iterable<number> = []): void {
+    this.mehr = new Set([...mehr].filter((x) => x !== id));
     this.ausgewaehlt = id;
     this.ausgewaehltTeil = id === null ? null : teil;
     for (const [mid] of this.modelle) this.faerbe(mid);
@@ -732,7 +738,7 @@ export class Viewer {
     if (!o) return;
     const mat = o.mesh.material as THREE.MeshStandardMaterial;
     const dunkel = cssFarbe("--card", "#f4f4f4").getHSL({ h: 0, s: 0, l: 0 }).l < 0.5;
-    const gewaehlt = id === this.ausgewaehlt && this.ausgewaehltTeil === null;
+    const gewaehlt = (id === this.ausgewaehlt && this.ausgewaehltTeil === null) || this.mehr.has(id);
     const grau = dunkel ? "#9aa0a8" : "#b4b9c1";
     if (this.ungueltig.has(id)) mat.color.set("#d63a2f");
     else if (gewaehlt) mat.color.set("#69e84a");
@@ -771,10 +777,17 @@ export class Viewer {
     return this.treffer(e)?.id ?? null;
   }
 
+  /** Zeigt nur diese Objekte (z. B. die der aktiven Platte); null = alle. */
+  setzeSichtbar(ids: Set<number> | null): void {
+    this.sichtbar = ids;
+    for (const [id, o] of this.modelle) o.mesh.visible = this.modus === "vorbereiten" && (!ids || ids.has(id));
+    this.render();
+  }
+
   /** Getroffenes Objekt und ggf. Teil. Teile haben Vorrang, auch wenn sie im Objekt liegen. */
   private treffer(e: PointerEvent): { id: number; teil: number | null } | null {
     this.strahl(e);
-    const hits = this.raycaster.intersectObjects([...this.modelle.values()].map((o) => o.mesh), true);
+    const hits = this.raycaster.intersectObjects([...this.modelle.values()].filter((o) => o.mesh.visible).map((o) => o.mesh), true);
     if (!hits.length) return null;
     const t = hits.find((h) => h.object.userData.teil !== undefined && h.object.visible);
     const h = t ?? hits[0];
@@ -834,13 +847,24 @@ export class Viewer {
     const start = this.ebenenPunkt(e);
     const o = this.modelle.get(id);
     if (!start || !o) return;
-    if (this.ausgewaehlt !== id || this.ausgewaehltTeil !== tr.teil) {
+    // Umschalt/Strg/⌘: Objekt zur Auswahl hinzufügen oder entfernen.
+    if (e.shiftKey || e.ctrlKey || e.metaKey) {
+      this.onAuswahl(id, null, true);
+      this.druckPunkt = null;
+      return;
+    }
+    const inAuswahl = (this.ausgewaehlt === id && this.ausgewaehltTeil === tr.teil) || (this.mehr.has(id) && tr.teil === null);
+    if (!inAuswahl) {
       this.waehle(id, tr.teil);
       this.onAuswahl(id, tr.teil);
     }
-    // Teile werden mit den Griffen oder im Lagefenster bewegt; Ziehen verschiebt das ganze Objekt.
+    // Teile werden mit den Griffen oder im Lagefenster bewegt; Ziehen verschiebt das Objekt (bei Mehrfachauswahl alle).
+    const mit = [this.ausgewaehlt, ...this.mehr]
+      .filter((x): x is number => x !== null && x !== id)
+      .map((x) => this.modelle.get(x) && { id: x, x0: this.modelle.get(x)!.mesh.position.x, y0: this.modelle.get(x)!.mesh.position.y })
+      .filter((x): x is { id: number; x0: number; y0: number } => !!x);
     this.controls.enabled = false;
-    this.ziehen = { id, start, x0: o.mesh.position.x, y0: o.mesh.position.y, bewegt: false };
+    this.ziehen = { id, start, x0: o.mesh.position.x, y0: o.mesh.position.y, bewegt: false, mit };
     this.canvas.setPointerCapture(e.pointerId);
   }
 
@@ -863,11 +887,17 @@ export class Viewer {
     if (!o) return;
     if (!z.bewegt) this.onLageStart(z.id);
     z.bewegt = true;
-    o.mesh.position.x = Math.round((z.x0 + p.x - z.start.x) * 10) / 10;
-    o.mesh.position.y = Math.round((z.y0 + p.y - z.start.y) * 10) / 10;
-    o.mesh.updateMatrixWorld(true);
+    const dx = Math.round((p.x - z.start.x) * 10) / 10;
+    const dy = Math.round((p.y - z.start.y) * 10) / 10;
+    for (const m of [{ id: z.id, x0: z.x0, y0: z.y0 }, ...z.mit]) {
+      const mo = this.modelle.get(m.id);
+      if (!mo) continue;
+      mo.mesh.position.x = Math.round((m.x0 + dx) * 10) / 10;
+      mo.mesh.position.y = Math.round((m.y0 + dy) * 10) / 10;
+      mo.mesh.updateMatrixWorld(true);
+      this.onLage(m.id, this.lageVon(mo));
+    }
     this.render();
-    this.onLage(z.id, this.lageVon(o));
   }
 
   private loslassen(e: PointerEvent): void {
@@ -897,7 +927,7 @@ export class Viewer {
   setzeModus(m: "vorbereiten" | "vorschau"): void {
     this.modus = m;
     // In der Vorschau zählen nur die Bahnen; Modelle ausblenden.
-    for (const o of this.modelle.values()) o.mesh.visible = m === "vorbereiten";
+    for (const [id, o] of this.modelle) o.mesh.visible = m === "vorbereiten" && (!this.sichtbar || this.sichtbar.has(id));
     this.vorschauGruppe.visible = m === "vorschau";
     this.flaechenMarke.visible = false;
     if (m !== "vorbereiten") this.schnittEbene.visible = this.bereichKasten.visible = false;

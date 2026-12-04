@@ -44,6 +44,8 @@ interface PlattenObjekt extends ModellInfo {
   /** Gemalte Stützen und Naht je Dreieck des Hauptnetzes (0 / 1 erzwingen / 2 blockieren). */
   stuetzen: Uint8Array | null;
   naht: Uint8Array | null;
+  /** Nummer der Platte (0 = erste). */
+  platte: number;
 }
 
 interface Bereich {
@@ -109,6 +111,12 @@ let objekte: PlattenObjekt[] = [];
 let auswahl: number | null = null;
 let auswahlTeil: number | null = null;
 let auswahlBereich: number | null = null;
+/** Weitere ausgewählte Objekte (Mehrfachauswahl). */
+let mehrAuswahl = new Set<number>();
+let aktivePlatte = 0;
+let plattenAnzahl = 1;
+/** Objekte der aktiven Platte. */
+const auf = () => objekte.filter((o) => o.platte === aktivePlatte);
 let ergebnis: SliceAntwort | null = null;
 let schichten: Schicht[] = [];
 let beschaeftigt = false;
@@ -150,7 +158,7 @@ const ICON_DRUCKER = `<svg viewBox="0 0 34 30" width="34" height="30" fill="none
 const ICON_MODELL = `<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M12 3l8 4.6v8.8L12 21l-8-4.6V7.6z"/><path d="M4 7.6l8 4.6 8-4.6M12 12.2V21"/></svg>`;
 const ICON_PLUS = `<svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M10 4v12M4 10h12"/></svg>`;
 
-function kachel(html: string, gedrueckt: boolean, klick: () => void, extraKlasse = ""): HTMLButtonElement {
+function kachel(html: string, gedrueckt: boolean, klick: (e: MouseEvent) => void, extraKlasse = ""): HTMLButtonElement {
   const b = document.createElement("button");
   b.type = "button";
   b.className = `tile ${extraKlasse}`.trim();
@@ -418,18 +426,24 @@ async function zeigeEngine(): Promise<void> {
 function zeigeModelle(): void {
   const box = $("modelle");
   box.replaceChildren();
-  if (!objekte.length) {
+  const liste = auf();
+  if (!liste.length) {
     const p = document.createElement("div");
     p.className = "empty";
     p.textContent = "Noch kein Modell auf der Platte.";
     box.append(p);
   }
-  for (const o of objekte) {
+  for (const o of liste) {
     const g = groesse(o);
     const n = Object.keys(o.einstellungen).length;
     const klein = `${zahl(g[0], 0)}×${zahl(g[1], 0)}×${zahl(g[2], 0)}`;
     const marke = n ? `<em class="obz" title="${n} eigene Einstellung${n === 1 ? "" : "en"}">${n}</em>` : "";
-    const t = kachel(`${ICON_MODELL}<b>${esc(o.name)}</b>${marke}<small>${klein}</small>`, o.id === auswahl && auswahlTeil === null, () => waehle(o.id), n ? "chg" : "");
+    const t = kachel(
+      `${ICON_MODELL}<b>${esc(o.name)}</b>${marke}<small>${klein}</small>`,
+      (o.id === auswahl && auswahlTeil === null && auswahlBereich === null) || mehrAuswahl.has(o.id),
+      (e) => (e.shiftKey || e.metaKey || e.ctrlKey ? umschalteAuswahl(o.id) : waehle(o.id)),
+      n ? "chg" : "",
+    );
     if (o.id === auswahl) {
       const plus = knopf("gear", "Teil hinzufügen: Modifier, negativer Körper, Stützen-Blocker …", ICON_PLUS, (e) => {
         e.stopPropagation();
@@ -492,10 +506,11 @@ function zeigeModelle(): void {
     }
   }
   box.append(kachel(`${ICON_PLUS}<b>Modell hinzufügen …</b>`, false, waehleDateien, "add"));
-  $("k2n").textContent = objekte.length > 1 ? `${objekte.length} Modelle` : "";
-  $("k2t").textContent = objekte.length === 1 ? objekte[0].name : "Modell";
-  $("k2").classList.toggle("done", objekte.length > 0);
-  $("leer").hidden = objekte.length > 0;
+  $("k2n").textContent = liste.length > 1 ? `${liste.length} Modelle` : "";
+  $("k2t").textContent = liste.length === 1 ? liste[0].name : "Modell";
+  $("k2").classList.toggle("done", liste.length > 0);
+  $("leer").hidden = liste.length > 0;
+  zeigePlatten();
 }
 
 function knopf(klasse: string, titel: string, icon: string, klick: (e: MouseEvent) => void): HTMLButtonElement {
@@ -738,6 +753,7 @@ async function setzeAufPlatte(info: ModellInfo, vorlage?: PlattenObjekt): Promis
     schichtprofil: vorlage?.schichtprofil ? [...vorlage.schichtprofil] : null,
     stuetzen: vorlage?.stuetzen ? vorlage.stuetzen.slice() : null,
     naht: vorlage?.naht ? vorlage.naht.slice() : null,
+    platte: aktivePlatte,
   };
   objekte.push(obj);
   viewer.fuegeModellHinzu(info.id, daten, lage);
@@ -765,7 +781,7 @@ function setzeXY(o: PlattenObjekt, x: number, y: number): void {
 function freiePosition(o: PlattenObjekt): void {
   const { w: bw, d: bd } = bettMass();
   const g = grundriss(o);
-  const andere = objekte.filter((x) => x !== o).map((q) => viewer.umriss(q.id));
+  const andere = auf().filter((x) => x !== o).map((q) => viewer.umriss(q.id));
   const abstand = 5;
   const frei = (cx: number, cy: number) =>
     cx - g.l >= 0 && cy - g.v >= 0 && cx + g.r <= bw && cy + g.h <= bd &&
@@ -784,14 +800,15 @@ function freiePosition(o: PlattenObjekt): void {
 
 /** Reihenweise anordnen und als Block auf dem Bett zentrieren. */
 function anordnen(): void {
-  if (!objekte.length) return;
+  const liste = auf();
+  if (!liste.length) return;
   merke();
   const { w: bw, d: bd } = bettMass();
   const abstand = 5;
-  const mass = new Map(objekte.map((o) => [o, grundriss(o)]));
+  const mass = new Map(liste.map((o) => [o, grundriss(o)]));
   const tiefe = (o: PlattenObjekt) => mass.get(o)!.v + mass.get(o)!.h;
   const breite = (o: PlattenObjekt) => mass.get(o)!.l + mass.get(o)!.r;
-  const sortiert = [...objekte].sort((a, b) => tiefe(b) - tiefe(a));
+  const sortiert = [...liste].sort((a, b) => tiefe(b) - tiefe(a));
   const reihen: { teile: PlattenObjekt[]; breite: number; tiefe: number }[] = [];
   let reihe = { teile: [] as PlattenObjekt[], breite: 0, tiefe: 0 };
   for (const o of sortiert) {
@@ -823,7 +840,7 @@ function anordnen(): void {
 function pruefePlatte(): boolean {
   const { w: bw, d: bd, h } = bettMass();
   const schlecht = new Set<number>();
-  for (const o of objekte) {
+  for (const o of auf()) {
     const u = viewer.umriss(o.id);
     if (!u) continue;
     if (u.min.x < -0.01 || u.min.y < -0.01 || u.max.x > bw + 0.01 || u.max.y > bd + 0.01 || u.max.z > h + 0.01) schlecht.add(o.id);
@@ -834,11 +851,12 @@ function pruefePlatte(): boolean {
   return schlecht.size === 0;
 }
 
-function waehle(id: number | null, teil: number | null = null, bereich: number | null = null): void {
+function waehle(id: number | null, teil: number | null = null, bereich: number | null = null, mehr: Iterable<number> = []): void {
   auswahl = id;
   auswahlTeil = id === null ? null : teil;
   auswahlBereich = id === null || teil !== null ? null : bereich;
-  viewer.waehle(id, auswahlTeil);
+  mehrAuswahl = new Set([...mehr].filter((x) => x !== id));
+  viewer.waehle(id, auswahlTeil, mehrAuswahl);
   zeigeAuswahl();
   zeigeModelle();
   // Ein offenes Objektfenster folgt der Auswahl.
@@ -884,7 +902,12 @@ function zeigeAuswahl(): void {
   $<HTMLButtonElement>("bUndo").disabled = !rueck.length;
   $<HTMLButtonElement>("bRedo").disabled = !vor.length;
   if (!z) return;
-  $("eName").textContent = z.name;
+  $("eName").textContent = mehrAuswahl.size ? `${z.name} + ${mehrAuswahl.size} weitere` : z.name;
+  const pl = $<HTMLSelectElement>("ePl");
+  $("ePlz").hidden = plattenAnzahl < 2 || !!z.t;
+  if (document.activeElement !== pl) {
+    pl.innerHTML = Array.from({ length: plattenAnzahl }, (_, i) => `<option value="${i}"${i === z.o.platte ? " selected" : ""}>Platte ${i + 1}</option>`).join("");
+  }
   const setze = (id: string, v: number | string) => {
     const el = $<HTMLInputElement>(id);
     if (document.activeElement !== el) el.value = typeof v === "number" ? String(Math.round(v * 100) / 100) : v;
@@ -941,6 +964,15 @@ function dreheUm(achse: "x" | "y" | "z", grad: number): void {
 function entferneAuswahl(): void {
   const o = objekte.find((x) => x.id === auswahl);
   if (!o || beschaeftigt) return;
+  if (mehrAuswahl.size) {
+    merke();
+    const weg = new Set(ausgewaehlte());
+    objekte = objekte.filter((x) => !weg.has(x));
+    for (const x of weg) viewer.entferneModell(x.id);
+    waehle(null);
+    nachAenderung();
+    return;
+  }
   const b = o.bereiche.find((x) => x.uid === auswahlBereich);
   if (b) {
     merke();
@@ -967,12 +999,17 @@ function entferneAuswahl(): void {
 }
 
 async function kopiereAuswahl(): Promise<void> {
-  const o = objekte.find((x) => x.id === auswahl);
-  if (!o || beschaeftigt) return;
+  const quellen = ausgewaehlte();
+  if (!quellen.length || beschaeftigt) return;
   merke();
-  const info = await invoke<ModellInfo>("modell_kopieren", { id: o.id });
-  geometrien.set(info.id, await geometrie(o.id));
-  await setzeAufPlatte(info, o);
+  const neu: number[] = [];
+  for (const o of quellen) {
+    const info = await invoke<ModellInfo>("modell_kopieren", { id: o.id });
+    geometrien.set(info.id, await geometrie(o.id));
+    await setzeAufPlatte(info, o);
+    neu.push(info.id);
+  }
+  if (neu.length > 1) waehle(neu[neu.length - 1], null, null, neu);
 }
 
 // ------------------------------------------------------------------ Rückgängig / Wiederholen
@@ -1006,7 +1043,9 @@ async function stelleHer(z: PlattenObjekt[]): Promise<void> {
     viewer.setzeLage(o.id, o.lage);
   }
   objekte = z;
-  const o = objekte.find((x) => x.id === auswahl);
+  plattenAnzahl = Math.max(plattenAnzahl, ...objekte.map((x) => x.platte + 1));
+  viewer.setzeSichtbar(new Set(auf().map((x) => x.id)));
+  const o = auf().find((x) => x.id === auswahl);
   waehle(o ? o.id : null, o?.teile.some((t) => t.uid === auswahlTeil) ? auswahlTeil : null);
   nachAenderung();
   fenster?.aktualisiere();
@@ -1043,7 +1082,23 @@ function setzeWerkzeug(w: Werkzeug): void {
   else if ($("status").textContent?.startsWith("Auf Fläche")) status("", "info");
 }
 
-viewer.onAuswahl = (id, teil) => waehle(id, teil);
+viewer.onAuswahl = (id, teil, umschalt) => (umschalt && id !== null ? umschalteAuswahl(id) : waehle(id, teil));
+
+/** Umschalt-/⌘-Klick: Objekt zur Auswahl hinzufügen oder herausnehmen. */
+function umschalteAuswahl(id: number): void {
+  const alle = new Set(auswahl === null ? [] : [auswahl, ...mehrAuswahl]);
+  if (alle.has(id)) alle.delete(id);
+  else alle.add(id);
+  const liste = [...alle];
+  const haupt = alle.has(id) ? id : liste[liste.length - 1] ?? null;
+  waehle(haupt, null, null, liste);
+}
+
+/** Alle ausgewählten Objekte (Haupt- und Mehrfachauswahl). */
+function ausgewaehlte(): PlattenObjekt[] {
+  const ids = new Set([auswahl, ...mehrAuswahl]);
+  return objekte.filter((o) => ids.has(o.id));
+}
 viewer.onTeilLage = (id, uid, lage) => {
   const t = objekte.find((q) => q.id === id)?.teile.find((x) => x.uid === uid);
   if (t) t.lage = lage;
@@ -1127,12 +1182,16 @@ $("bRedo").addEventListener("click", wiederholen);
 
 window.addEventListener("keydown", (e) => {
   const ziel = e.target as HTMLElement;
-  if (["INPUT", "TEXTAREA", "SELECT"].includes(ziel.tagName) || fenster?.el.contains(ziel)) return;
+  if (["INPUT", "TEXTAREA", "SELECT"].includes(ziel.tagName) || (ziel instanceof Node && fenster?.el.contains(ziel))) return;
   const strg = e.ctrlKey || e.metaKey;
   const k = e.key.toLowerCase();
   if (strg && k === "z" && !e.shiftKey) rueckgaengig();
   else if (strg && ((k === "z" && e.shiftKey) || k === "y")) wiederholen();
   else if (strg && (k === "d" || k === "v")) kopiereAuswahl();
+  else if (strg && k === "a" && modus === "vorbereiten") {
+    const liste = auf();
+    if (liste.length) waehle(liste[liste.length - 1].id, null, null, liste.map((o) => o.id));
+  }
   else if (strg || modus !== "vorbereiten") return;
   else if (e.key === "Delete" || e.key === "Backspace") entferneAuswahl();
   else if (e.key === "Escape") {
@@ -1623,7 +1682,7 @@ async function schneide(): Promise<void> {
     if (t.oben ? !behalten.oben : !behalten.unten) continue;
     const lage = neueLage(t.x, t.y);
     if ($<HTMLInputElement>(t.oben ? "cDrehO" : "cDrehU").checked) lage.q = [1, 0, 0, 0]; // 180° um X
-    const obj: PlattenObjekt = { ...t.info, lage, einstellungen: structuredClone(o.einstellungen), teile: [], bereiche: [], schichtprofil: null, stuetzen: null, naht: null };
+    const obj: PlattenObjekt = { ...t.info, lage, einstellungen: structuredClone(o.einstellungen), teile: [], bereiche: [], schichtprofil: null, stuetzen: null, naht: null, platte: o.platte };
     objekte.push(obj);
     viewer.fuegeModellHinzu(obj.id, await geometrie(obj.id), lage);
     obj.lage = viewer.lage(obj.id) ?? lage;
@@ -1649,6 +1708,140 @@ async function schneide(): Promise<void> {
 }
 $("cGo").addEventListener("click", schneide);
 
+// ------------------------------------------------------------------ Platten
+
+function zeigePlatten(): void {
+  const box = $("ptabs");
+  box.replaceChildren();
+  for (let i = 0; i < plattenAnzahl; i++) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "ptab";
+    b.setAttribute("aria-pressed", String(i === aktivePlatte));
+    const n = objekte.filter((o) => o.platte === i).length;
+    b.innerHTML = `Platte ${i + 1}<small>${n}</small>${ergebnisse.has(i) ? `<i title="geslicet">✓</i>` : ""}`;
+    b.title = `Platte ${i + 1}: ${n} ${n === 1 ? "Modell" : "Modelle"}`;
+    b.addEventListener("click", () => wechslePlatte(i));
+    box.append(b);
+  }
+  const plus = document.createElement("button");
+  plus.type = "button";
+  plus.className = "ptab neu";
+  plus.title = "Neue Platte";
+  plus.textContent = "+";
+  plus.addEventListener("click", neuePlatte);
+  box.append(plus);
+  if (plattenAnzahl > 1) {
+    const weg = document.createElement("button");
+    weg.type = "button";
+    weg.className = "ptab neu";
+    weg.title = `Platte ${aktivePlatte + 1} mit ihren Modellen entfernen`;
+    weg.textContent = "×";
+    weg.addEventListener("click", entfernePlatte);
+    box.append(weg);
+    const alle = document.createElement("button");
+    alle.type = "button";
+    alle.className = "ptab alle";
+    alle.textContent = "Alle slicen";
+    alle.title = "Alle Platten nacheinander slicen";
+    alle.addEventListener("click", alleSlicen);
+    box.append(alle);
+  }
+  $("alleSpeichern").hidden = ergebnisse.size < 2;
+}
+
+async function wechslePlatte(i: number): Promise<void> {
+  if (beschaeftigt || i === aktivePlatte || i < 0 || i >= plattenAnzahl) return;
+  if (werkzeug) setzeWerkzeug(null);
+  aktivePlatte = i;
+  waehle(null);
+  viewer.setzeSichtbar(new Set(auf().map((o) => o.id)));
+  // Ergebnis dieser Platte zeigen, falls vorhanden.
+  ergebnis = null;
+  schichten = [];
+  viewer.leereVorschau();
+  $("ergebnis").hidden = true;
+  $("speichern").hidden = true;
+  $<HTMLButtonElement>("tVorschau").disabled = true;
+  setzeModus("vorbereiten");
+  const e = ergebnisse.get(i);
+  if (e) {
+    try {
+      schichten = viewer.setzeVorschau(await invoke<ArrayBuffer>("gcode_vorschau", { pfad: e.gcode }));
+      ergebnis = e;
+      zeigeErgebnis();
+      $<HTMLButtonElement>("tVorschau").disabled = false;
+    } catch {
+      ergebnisse.delete(i);
+    }
+  }
+  zeigeModelle();
+  pruefePlatte();
+  aktualisiereKnopf();
+}
+
+function neuePlatte(): void {
+  plattenAnzahl++;
+  wechslePlatte(plattenAnzahl - 1);
+  zeigePlatten();
+}
+
+function entfernePlatte(): void {
+  if (plattenAnzahl < 2 || beschaeftigt) return;
+  merke();
+  const weg = aktivePlatte;
+  for (const o of objekte.filter((x) => x.platte === weg)) viewer.entferneModell(o.id);
+  objekte = objekte.filter((x) => x.platte !== weg);
+  for (const o of objekte) if (o.platte > weg) o.platte--;
+  const neu = new Map<number, SliceAntwort>();
+  for (const [k, v] of ergebnisse) if (k !== weg) neu.set(k > weg ? k - 1 : k, v);
+  ergebnisse.clear();
+  for (const [k, v] of neu) ergebnisse.set(k, v);
+  plattenAnzahl--;
+  aktivePlatte = -1;
+  wechslePlatte(Math.min(weg, plattenAnzahl - 1));
+}
+
+async function alleSlicen(): Promise<void> {
+  if (beschaeftigt) return;
+  for (let i = 0; i < plattenAnzahl; i++) {
+    if (!objekte.some((o) => o.platte === i)) continue;
+    await wechslePlatte(i);
+    if (ergebnisse.has(i)) continue;
+    await slicen();
+    if (!ergebnisse.has(i)) return; // Fehler: dort stehen bleiben
+  }
+}
+
+$<HTMLSelectElement>("ePl").addEventListener("change", (e) => {
+  const ziel = Number((e.target as HTMLSelectElement).value);
+  const liste = ausgewaehlte();
+  if (!liste.length || ziel === aktivePlatte) return;
+  merke();
+  for (const o of liste) o.platte = ziel;
+  waehle(null);
+  viewer.setzeSichtbar(new Set(auf().map((o) => o.id)));
+  ergebnisse.delete(ziel);
+  nachAenderung();
+  status(`${liste.length === 1 ? "Modell" : `${liste.length} Modelle`} auf Platte ${ziel + 1} verschoben.`, "info");
+});
+
+$("alleSpeichern").addEventListener("click", async () => {
+  const ordner = await open({ directory: true, multiple: false });
+  if (!ordner || Array.isArray(ordner)) return;
+  const name = (projektPfad?.split(/[\\/]/).pop()?.replace(/\.3mf$/i, "") ?? "platte").replace(/[^\p{L}\p{N}_-]+/gu, "_");
+  let n = 0;
+  for (const [i, e] of [...ergebnisse].sort((a, b) => a[0] - b[0])) {
+    try {
+      await invoke("gcode_speichern", { quelle: e.gcode, ziel: `${ordner}/${name}_platte${i + 1}.gcode` });
+      n++;
+    } catch (err) {
+      return status(`Speichern fehlgeschlagen: ${err}`);
+    }
+  }
+  status(`${n} G-Code-Dateien gespeichert in ${ordner}`, "info");
+});
+
 // ------------------------------------------------------------------ Projekt speichern / öffnen
 
 /** Gespeicherter Zustand der Platte (Metadata/nexus_projekt.json im 3MF). */
@@ -1668,6 +1861,7 @@ interface ProjektDaten {
     stuetzen?: [number, number][];
     naht?: [number, number][];
     dreiecke?: number;
+    platte?: number;
   }[];
 }
 
@@ -1688,16 +1882,24 @@ function projektDaten(): ProjektDaten {
       schichtprofil: o.schichtprofil,
       stuetzen: alsListe(o.stuetzen),
       naht: alsListe(o.naht),
+      platte: o.platte,
     })),
   };
 }
 
 /** Objekte für den Rust-Teil: Lage als Matrix, Einstellungen als Orca-Text. */
-function plattenDaten() {
+function plattenDaten(liste: PlattenObjekt[] = auf(), versetzt = false) {
   const text = (e: Record<string, unknown>) => Object.fromEntries(Object.entries(e).map(([k, v]) => [k, orcaText(v)]));
-  return objekte.map((o) => ({
+  // Beim Speichern als Projekt liegen weitere Platten in Orca rechts daneben (nicht übereinander).
+  const versatz = (o: PlattenObjekt) => (versetzt ? o.platte * bettMass().w * 1.2 : 0);
+  const matrix = (o: PlattenObjekt) => {
+    const m = viewer.matrix3mf(o.id);
+    if (m) m[9] += versatz(o);
+    return m;
+  };
+  return liste.map((o) => ({
     id: o.id,
-    platzierung: { x: o.lage.x, y: o.lage.y, matrix: viewer.matrix3mf(o.id) },
+    platzierung: { x: o.lage.x + versatz(o), y: o.lage.y, matrix: matrix(o) },
     einstellungen: text(o.einstellungen),
     teile: o.teile.map((t) => ({ id: t.id, typ: t.typ, matrix: viewer.teilMatrix3mf(t.uid), einstellungen: text(t.einstellungen) })),
     bereiche: o.bereiche.map((b) => ({ von: b.von, bis: b.bis, einstellungen: text(b.einstellungen) })),
@@ -1717,7 +1919,7 @@ async function speichereProjekt(unter = false): Promise<void> {
     pfad = /\.3mf$/i.test(ziel) ? ziel : `${ziel}.3mf`;
   }
   try {
-    await invoke("projekt_speichern", { pfad, objekte: plattenDaten(), zustand: projektDaten() });
+    await invoke("projekt_speichern", { pfad, objekte: plattenDaten(objekte, true), zustand: projektDaten() });
     projektPfad = pfad;
     status(`Projekt gespeichert: ${pfad}`, "info");
   } catch (e) {
@@ -1755,6 +1957,9 @@ async function oeffneProjekt(pfad: string, ersetzen: boolean): Promise<boolean> 
     for (const o of objekte) viewer.entferneModell(o.id);
     objekte = [];
     projektPfad = pfad;
+    plattenAnzahl = 1;
+    aktivePlatte = 0;
+    verwerfeErgebnis(true);
   }
   // Druckerprofil des Projekts wählen, falls es hier vorhanden ist.
   const p = d.profil;
@@ -1782,14 +1987,18 @@ async function oeffneProjekt(pfad: string, ersetzen: boolean): Promise<boolean> 
       schichtprofil: od.schichtprofil ?? null,
       stuetzen: ausListe(od.stuetzen, od.dreiecke),
       naht: ausListe(od.naht, od.dreiecke),
+      platte: ersetzen ? od.platte ?? 0 : aktivePlatte,
     };
+    plattenAnzahl = Math.max(plattenAnzahl, obj.platte + 1);
     objekte.push(obj);
     viewer.fuegeModellHinzu(obj.id, await geometrie(obj.id), obj.lage);
     for (const t of obj.teile) viewer.fuegeTeilHinzu(obj.id, t.uid, await geometrie(t.id), t.typ, t.lage);
     viewer.setzeLage(obj.id, obj.lage);
     obj.lage = viewer.lage(obj.id) ?? obj.lage;
   }
-  waehle(objekte.length ? objekte[objekte.length - 1].id : null);
+  viewer.setzeSichtbar(new Set(auf().map((o) => o.id)));
+  const sichtbare = auf();
+  waehle(sichtbare.length ? sichtbare[sichtbare.length - 1].id : null);
   nachAenderung();
   oeffneKarte("k2");
   if (ersetzen && !status_ist_info_profil()) status(`Projekt geöffnet: ${pfad.split(/[\\/]/).pop()}`, "info");
@@ -1818,7 +2027,13 @@ window.addEventListener("keydown", (e) => {
 
 const go = $<HTMLButtonElement>("go");
 
-function verwerfeErgebnis(): void {
+/** Slice-Ergebnisse je Platte. */
+const ergebnisse = new Map<number, SliceAntwort>();
+
+function verwerfeErgebnis(alle = false): void {
+  if (alle) ergebnisse.clear();
+  else ergebnisse.delete(aktivePlatte);
+  zeigePlatten();
   if (!ergebnis && !schichten.length) return aktualisiereKnopf();
   ergebnis = null;
   schichten = [];
@@ -1851,7 +2066,7 @@ async function slicen(): Promise<void> {
   if (!imTauri) return wackeln("Slicen geht nur in der Desktop-App.");
   if (!p) return wackeln("Bitte zuerst ein gültiges Druckerprofil wählen.", "k1");
   await stand!.speichern();
-  if (!objekte.length) return wackeln("Bitte zuerst ein Modell auf die Platte legen.", "k2");
+  if (!auf().length) return wackeln("Bitte zuerst ein Modell auf die Platte legen.", "k2");
   if (!pruefePlatte()) return wackeln("Mindestens ein Modell liegt außerhalb des Bauraums (rot markiert).");
   if (engine && !engine.gefunden) return wackeln(`OrcaSlicer nicht gefunden. ${engine.meldung}`, "k1");
 
@@ -1871,11 +2086,14 @@ async function slicen(): Promise<void> {
     const antwort = await invoke<SliceAntwort>("platte_slicen", {
       objekte: plattenDaten(),
       profil: p.pfad,
+      platte: aktivePlatte,
     });
     go.textContent = "Vorschau wird geladen …";
     const daten = await invoke<ArrayBuffer>("gcode_vorschau", { pfad: antwort.gcode });
     schichten = viewer.setzeVorschau(daten);
     ergebnis = antwort;
+    ergebnisse.set(aktivePlatte, antwort);
+    zeigePlatten();
     zeigeErgebnis();
     status("");
     $<HTMLButtonElement>("tVorschau").disabled = false;
@@ -2038,7 +2256,7 @@ async function start(): Promise<void> {
     zeigeProzess();
     fenster?.aktualisiere();
     pruefePlatte();
-    verwerfeErgebnis();
+    verwerfeErgebnis(true);
   };
   await Promise.all([zeigeEngine(), ladeProfile().catch((e) => status(`Profile konnten nicht geladen werden: ${e}`))]);
 
@@ -2047,7 +2265,30 @@ async function start(): Promise<void> {
   if (startDateien.length && (await invoke<boolean>("test_autoslice"))) await slicen();
   const testFenster = await invoke<string | null>("test_fenster");
   if (testFenster === "drucker") druckerWahl.oeffne();
-  else if (testFenster?.startsWith("malen")) {
+  else if (testFenster === "mehrfach") {
+    setTimeout(async () => {
+      document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true }));
+      await kopiereAuswahl();
+    }, 1500);
+  } else if (testFenster?.startsWith("platten")) {
+    setTimeout(async () => {
+      if (objekte.length < 2) return;
+      const zweites = objekte[1];
+      waehle(zweites.id);
+      neuePlatte();
+      // Zweites Modell auf Platte 2 verschieben (wie über das Auswahlfeld).
+      merke();
+      zweites.platte = 1;
+      viewer.setzeSichtbar(new Set(auf().map((o) => o.id)));
+      nachAenderung();
+      if (testFenster === "platten-slicen") await alleSlicen();
+      else {
+        await wechslePlatte(0);
+        const a = objekte[0];
+        waehle(a.id);
+      }
+    }, 1500);
+  } else if (testFenster?.startsWith("malen")) {
     setTimeout(async () => {
       const o = objekte[0];
       if (!o) return;
@@ -2102,7 +2343,7 @@ async function start(): Promise<void> {
       waehle(o.id, m.uid);
       if (testFenster === "teile-slicen") slicen();
       else if (testFenster === "teile-projekt") {
-        await invoke("projekt_speichern", { pfad: "/tmp/nexus-test-projekt.3mf", objekte: plattenDaten(), zustand: projektDaten() });
+        await invoke("projekt_speichern", { pfad: "/tmp/nexus-test-projekt.3mf", objekte: plattenDaten(objekte, true), zustand: projektDaten() });
         for (const x of objekte) viewer.entferneModell(x.id);
         objekte = [];
         nachAenderung();

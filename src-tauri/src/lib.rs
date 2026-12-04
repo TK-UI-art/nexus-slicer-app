@@ -542,11 +542,18 @@ async fn projekt_oeffnen(pfad: String, state: State<'_, AppState>) -> Result<Opt
 }
 
 #[tauri::command]
-async fn platte_slicen(objekte: Vec<PlattenObjekt>, profil: String, app: tauri::AppHandle, state: State<'_, AppState>) -> Result<SliceAntwort, String> {
+async fn platte_slicen(
+    objekte: Vec<PlattenObjekt>,
+    profil: String,
+    platte: Option<u32>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<SliceAntwort, String> {
     if objekte.is_empty() {
         return Err("Keine Modelle auf der Platte".into());
     }
-    let ausgabe = slice_dir();
+    // Jede Platte in einem eigenen Ordner, damit mehrere Ergebnisse nebeneinander bestehen.
+    let ausgabe = slice_dir().join(format!("platte-{}", platte.unwrap_or(0) + 1));
     let _ = fs::remove_dir_all(&ausgabe);
     fs::create_dir_all(&ausgabe).map_err(fehler)?;
     let platte = ausgabe.join("platte.3mf");

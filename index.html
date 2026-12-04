@@ -49,6 +49,7 @@
       </section>
 
       <button class="subgo" id="speichern" hidden>G-Code speichern …</button>
+      <button class="subgo" id="alleSpeichern" hidden>G-Code aller Platten speichern …</button>
       <button class="go" id="go">Platte slicen</button>
     </aside>
 
@@ -81,6 +82,7 @@
         </div>
 
         <!-- Vorbereiten: Werkzeuge für das gewählte Modell -->
+        <div class="ptabs" id="ptabs" role="tablist" aria-label="Platten"></div>
         <div class="epop" id="epop" hidden role="group" aria-label="Lage des Objekts">
           <div class="eh"><b id="eName"></b><button type="button" class="ek" id="eReset" title="Drehung, Größe und Spiegelung zurücksetzen">Zurücksetzen</button></div>
           <span class="warn" id="eWarn"></span>
@@ -89,6 +91,7 @@
             <span>Drehung</span><label>X<input type="number" id="eRx" step="15"></label><label>Y<input type="number" id="eRy" step="15"></label><label>Z<input type="number" id="eRz" step="15"></label><em>°</em>
             <span>Größe</span><label>X<input type="number" id="eSx" step="1" min="0.01"></label><label>Y<input type="number" id="eSy" step="1" min="0.01"></label><label>Z<input type="number" id="eSz" step="1" min="0.01"></label><em>mm</em>
             <span>Skalierung</span><label class="w2"><input type="number" id="eS" step="5" min="1"></label><button type="button" class="ek" id="eLock" aria-pressed="true" title="Größe in allen Richtungen gleich ändern">gleichmäßig</button><em>%</em>
+            <span id="ePlz" hidden>Platte</span><select id="ePl" class="w4"></select>
             <span>Spiegeln</span><button type="button" class="ek" id="eMx" title="An der X-Achse spiegeln">X</button><button type="button" class="ek" id="eMy" title="An der Y-Achse spiegeln">Y</button><button type="button" class="ek" id="eMz" title="An der Z-Achse spiegeln">Z</button><em></em>
           </div>
         </div>
