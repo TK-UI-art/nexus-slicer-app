@@ -362,6 +362,33 @@ pub fn parse_3mf(bytes: &[u8]) -> Result<Mesh, MeshError> {
     Ok(mesh)
 }
 
+/// Liest ein Nexus-Projekt: den gespeicherten Zustand (JSON) und die Netze aller Objekte nach 3MF-Objektnummer
+/// (ohne Lage, in Millimetern). `None`, wenn die Datei kein Nexus-Projekt ist.
+pub fn read_project(bytes: &[u8]) -> Result<Option<(String, HashMap<String, Mesh>)>, MeshError> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| MeshError::ThreeMf(e.to_string()))?;
+    let mut json = String::new();
+    match zip.by_name(NEXUS_PROJEKT) {
+        Ok(mut f) => f.read_to_string(&mut json)?,
+        Err(_) => return Ok(None),
+    };
+    let mut xml = String::new();
+    zip.by_name("3D/3dmodel.model").map_err(|e| MeshError::ThreeMf(e.to_string()))?.read_to_string(&mut xml)?;
+    let mut objects = HashMap::new();
+    let (mut build, mut scale) = (Vec::new(), 1.0);
+    parse_model_xml(&xml, &mut objects, &mut build, &mut scale)?;
+    let unit = Matrix([[scale, 0.0, 0.0], [0.0, scale, 0.0], [0.0, 0.0, scale], [0.0, 0.0, 0.0]]);
+    let mut netze = HashMap::new();
+    for (id, o) in objects {
+        if o.mesh.triangles.is_empty() {
+            continue;
+        }
+        let mut m = Mesh::default();
+        m.append(&o.mesh, &unit);
+        netze.insert(id, m);
+    }
+    Ok(Some((json, netze)))
+}
+
 // ---------------------------------------------------------------- Grundkörper
 
 /// Einfache Körper für Modifier, negative Körper und Stützen-Blocker (wie Orcas „Form hinzufügen“).
@@ -495,6 +522,21 @@ pub const PART_TYPES: [&str; 5] = ["normal_part", "modifier_part", "negative_par
 /// Eigene Einstellungen je Objekt landen wie bei Orca in `Metadata/model_settings.config`;
 /// Orca liest sie auch aus 3MF-Dateien anderer Programme.
 pub fn write_plate_3mf(path: &Path, items: &[PlateItem]) -> Result<(), MeshError> {
+    write_plate_3mf_mit(path, items, &|_| Vec::new())
+}
+
+/// 3MF-Objektnummern eines Plattenobjekts: Hauptnetz und Teile (in Reihenfolge).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlateIds {
+    pub main: usize,
+    pub parts: Vec<usize>,
+}
+
+/// Datei im 3MF, in der Nexus seinen vollständigen Zustand ablegt (Orca ignoriert sie).
+pub const NEXUS_PROJEKT: &str = "Metadata/nexus_projekt.json";
+
+/// Wie [`write_plate_3mf`]; `extra` bekommt die vergebenen Objektnummern und liefert zusätzliche Dateien.
+pub fn write_plate_3mf_mit(path: &Path, items: &[PlateItem], extra: &dyn Fn(&[PlateIds]) -> Vec<(String, Vec<u8>)>) -> Result<(), MeshError> {
     let mut model = String::with_capacity(1 << 16);
     model.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     model.push_str("<model unit=\"millimeter\" xml:lang=\"de-DE\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n");
@@ -519,6 +561,7 @@ pub fn write_plate_3mf(path: &Path, items: &[PlateItem]) -> Result<(), MeshError
     let mut config = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
     let mut build = String::new();
     let mut next = 1usize;
+    let mut alle_ids = Vec::new();
     for it in items {
         let main = next;
         next += 1;
@@ -529,6 +572,7 @@ pub fn write_plate_3mf(path: &Path, items: &[PlateItem]) -> Result<(), MeshError
             part_ids.push(next);
             next += 1;
         }
+        alle_ids.push(PlateIds { main, parts: part_ids.clone() });
         // Mit Teilen: Behälterobjekt aus Komponenten (Hauptnetz unverändert, Teile mit ihrer Lage).
         let top = if it.parts.is_empty() {
             main
@@ -581,6 +625,10 @@ pub fn write_plate_3mf(path: &Path, items: &[PlateItem]) -> Result<(), MeshError
     zip.write_all(model.as_bytes())?;
     zip.start_file("Metadata/model_settings.config", opt).map_err(io)?;
     zip.write_all(config.as_bytes())?;
+    for (name, daten) in extra(&alle_ids) {
+        zip.start_file(name, opt).map_err(io)?;
+        zip.write_all(&daten)?;
+    }
     zip.finish().map_err(io)?;
     Ok(())
 }
@@ -724,6 +772,39 @@ mod tests {
         zip.by_name("Metadata/model_settings.config").unwrap().read_to_string(&mut cfg).unwrap();
         assert!(cfg.contains(r#"<object id="3">"#), "{cfg}");
         assert!(cfg.contains(r#"<part id="2" subtype="modifier_part">"#) && cfg.contains(r#"key="sparse_infill_density" value="100%""#), "{cfg}");
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn projekt_hin_und_zurueck() {
+        let mut cube = parse_stl(cube_ascii().as_bytes()).unwrap();
+        cube.normalize();
+        let kugel = grundkoerper("kugel", 8.0).unwrap();
+        let leer = BTreeMap::new();
+        let path = std::env::temp_dir().join(format!("nexus-projekt-{}.3mf", std::process::id()));
+        let items = [
+            PlateItem { name: "A", mesh: &cube, placement: Placement::new(50.0, 50.0, 0.0, 1.0), settings: &leer, parts: vec![] },
+            PlateItem {
+                name: "B",
+                mesh: &cube,
+                placement: Placement::new(100.0, 50.0, 0.0, 1.0),
+                settings: &leer,
+                parts: vec![PlatePart { name: "K", mesh: &kugel, subtype: "negative_part", matrix: Matrix::IDENTITY, settings: &leer }],
+            },
+        ];
+        write_plate_3mf_mit(&path, &items, &|ids| {
+            assert_eq!(ids, &[PlateIds { main: 1, parts: vec![] }, PlateIds { main: 2, parts: vec![3] }]);
+            vec![(NEXUS_PROJEKT.to_string(), br#"{"version":1}"#.to_vec())]
+        })
+        .unwrap();
+        let (json, netze) = read_project(&fs::read(&path).unwrap()).unwrap().unwrap();
+        assert_eq!(json, r#"{"version":1}"#);
+        assert_eq!(netze["1"].triangles.len(), 12);
+        assert_eq!(netze["3"].triangles.len(), kugel.triangles.len());
+        assert!(!netze.contains_key("4"), "Behälterobjekt hat kein eigenes Netz");
+        // Ohne Projektdaten: kein Nexus-Projekt, aber normal ladbar.
+        write_plate_3mf(&path, &items[..1]).unwrap();
+        assert!(read_project(&fs::read(&path).unwrap()).unwrap().is_none());
         fs::remove_file(&path).unwrap();
     }
 

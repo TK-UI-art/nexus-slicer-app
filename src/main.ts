@@ -650,6 +650,8 @@ async function ladeDateien(pfade: string[]): Promise<void> {
   merke();
   for (const pfad of modelle) {
     try {
+      // Nexus-Projekte mit Lage, Teilen und Einstellungen übernehmen.
+      if (/\.3mf$/i.test(pfad) && (await oeffneProjekt(pfad, false))) continue;
       const info = await invoke<ModellInfo>("modell_laden", { pfad });
       await setzeAufPlatte(info);
     } catch (e) {
@@ -1067,6 +1069,154 @@ window.addEventListener("keydown", (e) => {
   e.preventDefault();
 });
 
+// ------------------------------------------------------------------ Projekt speichern / öffnen
+
+/** Gespeicherter Zustand der Platte (Metadata/nexus_projekt.json im 3MF). */
+interface ProjektDaten {
+  version: number;
+  programm: string;
+  profil?: { pfad: string; name: string; basis: Basis };
+  objekte: {
+    name: string;
+    id?: number;
+    groesse?: [number, number, number];
+    lage: Lage;
+    einstellungen: Record<string, unknown>;
+    teile: { name: string; id?: number; groesse?: [number, number, number]; typ: TeilTyp; lage: TeilLage; einstellungen: Record<string, unknown> }[];
+  }[];
+}
+
+let projektPfad: string | null = null;
+
+function projektDaten(): ProjektDaten {
+  const a = stand?.aktiv;
+  return {
+    version: 1,
+    programm: "Nexus Slicer",
+    profil: a ? { pfad: a.pfad, name: a.name, basis: a.basis } : undefined,
+    objekte: objekte.map((o) => ({
+      name: o.name,
+      lage: o.lage,
+      einstellungen: o.einstellungen,
+      teile: o.teile.map((t) => ({ name: t.name, typ: t.typ, lage: t.lage, einstellungen: t.einstellungen })),
+    })),
+  };
+}
+
+/** Objekte für den Rust-Teil: Lage als Matrix, Einstellungen als Orca-Text. */
+function plattenDaten() {
+  const text = (e: Record<string, unknown>) => Object.fromEntries(Object.entries(e).map(([k, v]) => [k, orcaText(v)]));
+  return objekte.map((o) => ({
+    id: o.id,
+    platzierung: { x: o.lage.x, y: o.lage.y, matrix: viewer.matrix3mf(o.id) },
+    einstellungen: text(o.einstellungen),
+    teile: o.teile.map((t) => ({ id: t.id, typ: t.typ, matrix: viewer.teilMatrix3mf(t.uid), einstellungen: text(t.einstellungen) })),
+  }));
+}
+
+async function speichereProjekt(unter = false): Promise<void> {
+  if (!objekte.length) return status("Die Platte ist leer – nichts zu speichern.");
+  let pfad = projektPfad;
+  if (!pfad || unter) {
+    const name = (objekte.length === 1 ? objekte[0].name : "platte").replace(/[^\p{L}\p{N}_-]+/gu, "_");
+    const ziel = await save({ defaultPath: pfad ?? `${name}.3mf`, filters: [{ name: "Projekt (3MF)", extensions: ["3mf"] }] });
+    if (!ziel) return;
+    pfad = /\.3mf$/i.test(ziel) ? ziel : `${ziel}.3mf`;
+  }
+  try {
+    await invoke("projekt_speichern", { pfad, objekte: plattenDaten(), zustand: projektDaten() });
+    projektPfad = pfad;
+    status(`Projekt gespeichert: ${pfad}`, "info");
+  } catch (e) {
+    status(`Projekt konnte nicht gespeichert werden: ${e}`);
+  }
+}
+
+async function waehleProjekt(): Promise<void> {
+  const datei = await open({ multiple: false, filters: [{ name: "Projekt (3MF)", extensions: ["3mf", "3MF"] }] });
+  if (!datei || Array.isArray(datei)) return;
+  await oeffneProjekt(datei, true);
+}
+
+/** Lädt ein Projekt. `ersetzen`: die Platte vorher leeren. Gibt false zurück, wenn die Datei kein Nexus-Projekt ist. */
+async function oeffneProjekt(pfad: string, ersetzen: boolean): Promise<boolean> {
+  let d: ProjektDaten | null;
+  try {
+    d = await invoke<ProjektDaten | null>("projekt_oeffnen", { pfad });
+  } catch (e) {
+    status(`Projekt konnte nicht geöffnet werden: ${e}`);
+    return true;
+  }
+  if (!d) {
+    if (ersetzen) {
+      // Fremde 3MF (z. B. aus Orca oder von MakerWorld): als Modell laden.
+      merke();
+      for (const o of objekte) viewer.entferneModell(o.id);
+      objekte = [];
+      await ladeDateien([pfad]);
+    }
+    return false;
+  }
+  merke();
+  if (ersetzen) {
+    for (const o of objekte) viewer.entferneModell(o.id);
+    objekte = [];
+    projektPfad = pfad;
+  }
+  // Druckerprofil des Projekts wählen, falls es hier vorhanden ist.
+  const p = d.profil;
+  if (p && profile.some((x) => x.pfad === p.pfad) && stand?.aktiv?.pfad !== p.pfad) await waehleProfil(p.pfad);
+  else if (p && !profile.some((x) => x.pfad === p.pfad)) status(`Das Projekt wurde mit dem Profil „${p.name}“ gespeichert, das hier fehlt. Es gilt das aktive Profil.`, "info");
+  for (const od of d.objekte) {
+    if (od.id === undefined) continue;
+    const obj: PlattenObjekt = {
+      id: od.id,
+      name: od.name,
+      groesse: od.groesse ?? [0, 0, 0],
+      dreiecke: 0,
+      lage: od.lage,
+      einstellungen: od.einstellungen ?? {},
+      teile: (od.teile ?? []).filter((t) => t.id !== undefined).map((t) => ({
+        uid: naechsteTeilNr++,
+        id: t.id!,
+        name: t.name,
+        typ: t.typ,
+        groesse: t.groesse ?? [0, 0, 0],
+        lage: t.lage,
+        einstellungen: t.einstellungen ?? {},
+      })),
+    };
+    objekte.push(obj);
+    viewer.fuegeModellHinzu(obj.id, await geometrie(obj.id), obj.lage);
+    for (const t of obj.teile) viewer.fuegeTeilHinzu(obj.id, t.uid, await geometrie(t.id), t.typ, t.lage);
+    viewer.setzeLage(obj.id, obj.lage);
+    obj.lage = viewer.lage(obj.id) ?? obj.lage;
+  }
+  waehle(objekte.length ? objekte[objekte.length - 1].id : null);
+  nachAenderung();
+  oeffneKarte("k2");
+  if (ersetzen && !status_ist_info_profil()) status(`Projekt geöffnet: ${pfad.split(/[\\/]/).pop()}`, "info");
+  return true;
+}
+
+function status_ist_info_profil(): boolean {
+  return $("status").textContent?.startsWith("Das Projekt wurde mit dem Profil") ?? false;
+}
+
+$("bOpen").addEventListener("click", waehleProjekt);
+$("bSave").addEventListener("click", () => speichereProjekt());
+window.addEventListener("keydown", (e) => {
+  if (!(e.ctrlKey || e.metaKey)) return;
+  const k = e.key.toLowerCase();
+  if (k === "s") {
+    e.preventDefault();
+    speichereProjekt(e.shiftKey);
+  } else if (k === "o") {
+    e.preventDefault();
+    waehleProjekt();
+  }
+});
+
 // ------------------------------------------------------------------ Slicen
 
 const go = $<HTMLButtonElement>("go");
@@ -1122,17 +1272,7 @@ async function slicen(): Promise<void> {
   });
   try {
     const antwort = await invoke<SliceAntwort>("platte_slicen", {
-      objekte: objekte.map((o) => ({
-        id: o.id,
-        platzierung: { x: o.lage.x, y: o.lage.y, matrix: viewer.matrix3mf(o.id) },
-        einstellungen: Object.fromEntries(Object.entries(o.einstellungen).map(([k, v]) => [k, orcaText(v)])),
-        teile: o.teile.map((t) => ({
-          id: t.id,
-          typ: t.typ,
-          matrix: viewer.teilMatrix3mf(t.uid),
-          einstellungen: Object.fromEntries(Object.entries(t.einstellungen).map(([k, v]) => [k, orcaText(v)])),
-        })),
-      })),
+      objekte: plattenDaten(),
       profil: p.pfad,
     });
     go.textContent = "Vorschau wird geladen …";
@@ -1327,6 +1467,14 @@ async function start(): Promise<void> {
       viewer.setzeTeilLage(k.uid, k.lage);
       waehle(o.id, m.uid);
       if (testFenster === "teile-slicen") slicen();
+      else if (testFenster === "teile-projekt") {
+        await invoke("projekt_speichern", { pfad: "/tmp/nexus-test-projekt.3mf", objekte: plattenDaten(), zustand: projektDaten() });
+        for (const x of objekte) viewer.entferneModell(x.id);
+        objekte = [];
+        nachAenderung();
+        await oeffneProjekt("/tmp/nexus-test-projekt.3mf", true);
+        await slicen();
+      }
       else if (testFenster === "teile-menue") teilMenue.oeffne(o, document.querySelector<HTMLElement>("#modelle .tile")!);
       else oeffneTeilEinstellungen(o, m);
     }, 1500);

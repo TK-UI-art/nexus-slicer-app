@@ -333,6 +333,86 @@ fn slice_dir() -> PathBuf {
     app_dir().join("slices").join("aktuell")
 }
 
+/// Schreibt die Platte als 3MF; mit `zustand` als Nexus-Projekt (Zustand der Oberfläche mit Netz-Nummern).
+fn schreibe_platte(pfad: &Path, objekte: &[PlattenObjekt], state: &AppState, zustand: Option<serde_json::Value>) -> Result<(), String> {
+    let modelle = state.modelle.lock().unwrap();
+    let mut items = Vec::new();
+    for o in objekte {
+        let m = modelle.get(&o.id).ok_or("Modell nicht gefunden")?;
+        let mut parts = Vec::new();
+        for t in &o.teile {
+            let tm = modelle.get(&t.id).ok_or("Teil nicht gefunden")?;
+            let v = t.matrix;
+            parts.push(mesh::PlatePart {
+                name: tm.name.as_str(),
+                mesh: &tm.mesh,
+                subtype: t.typ.as_str(),
+                matrix: mesh::Matrix([[v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]], [v[9], v[10], v[11]]]),
+                settings: &t.einstellungen,
+            });
+        }
+        items.push(mesh::PlateItem { name: m.name.as_str(), mesh: &m.mesh, placement: o.platzierung, settings: &o.einstellungen, parts });
+    }
+    let extra = |ids: &[mesh::PlateIds]| -> Vec<(String, Vec<u8>)> {
+        let Some(mut z) = zustand.clone() else { return Vec::new() };
+        if let Some(objs) = z.get_mut("objekte").and_then(|v| v.as_array_mut()) {
+            for (o, id) in objs.iter_mut().zip(ids) {
+                o["netz"] = id.main.into();
+                if let Some(teile) = o.get_mut("teile").and_then(|v| v.as_array_mut()) {
+                    for (t, pid) in teile.iter_mut().zip(&id.parts) {
+                        t["netz"] = (*pid).into();
+                    }
+                }
+            }
+        }
+        vec![(mesh::NEXUS_PROJEKT.to_string(), serde_json::to_vec_pretty(&z).unwrap_or_default())]
+    };
+    mesh::write_plate_3mf_mit(pfad, &items, &extra).map_err(fehler)
+}
+
+/// Speichert die Platte als Projekt (3MF, auch in Orca zu öffnen).
+#[tauri::command]
+fn projekt_speichern(pfad: String, objekte: Vec<PlattenObjekt>, zustand: serde_json::Value, state: State<'_, AppState>) -> Result<(), String> {
+    let ziel = PathBuf::from(&pfad);
+    // Erst in eine Nachbardatei schreiben, dann umbenennen: Ein Fehler zerstört kein altes Projekt.
+    let tmp = ziel.with_extension("3mf.tmp");
+    schreibe_platte(&tmp, &objekte, &state, Some(zustand))?;
+    fs::rename(&tmp, &ziel).map_err(fehler)
+}
+
+/// Öffnet ein Nexus-Projekt. Registriert alle Netze und gibt den Zustand mit `id` (und `groesse`) je Objekt/Teil zurück.
+/// `null`, wenn die Datei kein Nexus-Projekt ist (dann als normales Modell laden).
+#[tauri::command]
+async fn projekt_oeffnen(pfad: String, state: State<'_, AppState>) -> Result<Option<serde_json::Value>, String> {
+    let p = PathBuf::from(&pfad);
+    let gelesen = tauri::async_runtime::spawn_blocking(move || fs::read(&p).map_err(fehler).and_then(|b| mesh::read_project(&b).map_err(fehler)))
+        .await
+        .map_err(fehler)??;
+    let Some((json, netze)) = gelesen else { return Ok(None) };
+    let mut z: serde_json::Value = serde_json::from_str(&json).map_err(|e| format!("Projektdaten beschädigt: {e}"))?;
+    let nimm = |eintrag: &mut serde_json::Value| -> Result<(), String> {
+        let netz = eintrag.get("netz").and_then(|v| v.as_u64()).ok_or("Projekt: Netznummer fehlt")?.to_string();
+        let mut mesh = netze.get(&netz).cloned().ok_or_else(|| format!("Projekt: Netz {netz} fehlt"))?;
+        mesh.normalize();
+        let name = eintrag.get("name").and_then(|v| v.as_str()).unwrap_or("Modell").to_string();
+        let info = registrieren(&state, name, mesh);
+        eintrag["id"] = info.id.into();
+        eintrag["groesse"] = serde_json::json!(info.groesse);
+        Ok(())
+    };
+    if let Some(objs) = z.get_mut("objekte").and_then(|v| v.as_array_mut()) {
+        for o in objs.iter_mut() {
+            nimm(o)?;
+            if let Some(teile) = o.get_mut("teile").and_then(|v| v.as_array_mut()) {
+                for t in teile.iter_mut() {
+                    nimm(t)?;
+                }
+            }
+        }
+    }
+    Ok(Some(z))
+}
+
 #[tauri::command]
 async fn platte_slicen(objekte: Vec<PlattenObjekt>, profil: String, app: tauri::AppHandle, state: State<'_, AppState>) -> Result<SliceAntwort, String> {
     if objekte.is_empty() {
@@ -342,27 +422,7 @@ async fn platte_slicen(objekte: Vec<PlattenObjekt>, profil: String, app: tauri::
     let _ = fs::remove_dir_all(&ausgabe);
     fs::create_dir_all(&ausgabe).map_err(fehler)?;
     let platte = ausgabe.join("platte.3mf");
-    {
-        let modelle = state.modelle.lock().unwrap();
-        let mut items = Vec::new();
-        for o in &objekte {
-            let m = modelle.get(&o.id).ok_or("Modell nicht gefunden")?;
-            let mut parts = Vec::new();
-            for t in &o.teile {
-                let tm = modelle.get(&t.id).ok_or("Teil nicht gefunden")?;
-                let v = t.matrix;
-                parts.push(mesh::PlatePart {
-                    name: tm.name.as_str(),
-                    mesh: &tm.mesh,
-                    subtype: t.typ.as_str(),
-                    matrix: mesh::Matrix([[v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]], [v[9], v[10], v[11]]]),
-                    settings: &t.einstellungen,
-                });
-            }
-            items.push(mesh::PlateItem { name: m.name.as_str(), mesh: &m.mesh, placement: o.platzierung, settings: &o.einstellungen, parts });
-        }
-        mesh::write_plate_3mf(&platte, &items).map_err(fehler)?;
-    }
+    schreibe_platte(&platte, &objekte, &state, None)?;
     let (antwort, bytes) = tauri::async_runtime::spawn_blocking(move || -> Result<(SliceAntwort, Vec<u8>), String> {
         let cli = OrcaCli::locate().map_err(fehler)?;
         let profile = NexusProfile::load(&PathBuf::from(&profil)).map_err(fehler)?;
@@ -449,6 +509,8 @@ pub fn run() {
             modell_geometrie,
             modell_entfernen,
             grundkoerper,
+            projekt_speichern,
+            projekt_oeffnen,
             platte_slicen,
             gcode_vorschau,
             gcode_speichern,

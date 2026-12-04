@@ -190,6 +190,8 @@ aside > .go, aside > .subgo { pointer-events: auto; }
 .epop .ek[aria-pressed="true"] { background: var(--acc); color: #111; border-color: transparent; }
 .epop .warn { color: var(--err); }
 .epop .warn:empty { display: none; }
+.pknopf { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }
+.pknopf .sbtn { width: 100%; }
 #eZl[hidden] { display: flex; visibility: hidden; }
 .tile.teil { margin-left: 22px; padding-top: 5px; padding-bottom: 5px; }
 .tile.teil b { font-size: 13px; }
