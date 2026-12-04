@@ -46,7 +46,7 @@ pub enum EngineError {
     Profile(#[from] crate::profile::ProfileError),
     #[error("Ein-/Ausgabefehler: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Slicen fehlgeschlagen (Exit-Code {code:?}):\n{log}")]
+    #[error("OrcaSlicer ist abgebrochen ({}):\n{log}", match code { Some(c) => format!("Exit-Code {c}"), None => "abgestürzt".to_string() })]
     Failed { code: Option<i32>, log: String },
     #[error("Slicen lief durch, aber es entstand kein G-Code.\n{0}")]
     NoOutput(String),

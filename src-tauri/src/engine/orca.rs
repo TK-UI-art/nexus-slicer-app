@@ -348,6 +348,14 @@ impl Drop for ProgressPipe {
     }
 }
 
+/// Die letzten aussagekräftigen Zeilen der Orca-Ausgabe für eine Fehlermeldung.
+pub fn error_tail(stdout: &[u8], stderr: &[u8]) -> String {
+    let text = format!("{}\n{}", String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr));
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let start = lines.len().saturating_sub(8);
+    if lines.is_empty() { "(keine Ausgabe)".into() } else { lines[start..].join("\n") }
+}
+
 /// G-Code-Dateien `plate_N.gcode` im Ordner, nach Plattennummer sortiert.
 pub fn find_plate_gcodes(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut found: Vec<(u32, PathBuf)> = Vec::new();
@@ -398,7 +406,9 @@ impl SlicingEngine for OrcaCli {
         }
         let out = std::thread::scope(|scope| {
             let reader = pipe.as_ref().map(|p| scope.spawn(|| p.read_until_done(on_progress)));
-            let out = Command::new(&self.binary).args(&args).output();
+            // Eigener, beschreibbarer Arbeitsordner: Orca legt dort Protokolldateien
+            // (z. B. 00000.log) an. Aus dem Finder gestartete Apps haben sonst „/“.
+            let out = Command::new(&self.binary).args(&args).current_dir(&job.output_dir).output();
             if let Some(p) = &pipe {
                 p.finish();
             }
@@ -417,7 +427,7 @@ impl SlicingEngine for OrcaCli {
         log.push_str(&String::from_utf8_lossy(&out.stderr));
 
         if !out.status.success() {
-            return Err(EngineError::Failed { code: out.status.code(), log });
+            return Err(EngineError::Failed { code: out.status.code(), log: error_tail(&out.stdout, &out.stderr) });
         }
         let gcode_files = find_plate_gcodes(&job.output_dir)?;
         if gcode_files.is_empty() {
@@ -549,6 +559,15 @@ mod tests {
         assert_eq!(inst.filaments[0], data.join("user/default/filament/f.json"));
         assert!(!data.join("user/default/machine/alt.json").exists(), "alte Profile entfernt");
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn fehlerausgabe_wird_gekuerzt() {
+        let out: String = (1..=20).map(|i| format!("Zeile {i}\n")).collect();
+        let t = error_tail(out.as_bytes(), b"\nlibc++abi: Absturz\n");
+        assert_eq!(t.lines().count(), 8);
+        assert!(t.ends_with("libc++abi: Absturz"));
+        assert_eq!(error_tail(b"", b""), "(keine Ausgabe)");
     }
 
     #[test]

@@ -539,7 +539,7 @@ async function slicen(): Promise<void> {
     $<HTMLButtonElement>("tVorschau").disabled = false;
     setzeModus("vorschau");
   } catch (e) {
-    status(`Slicen fehlgeschlagen:\n${String(e).split("\n").slice(0, 8).join("\n")}`);
+    status(`Slicen fehlgeschlagen. ${String(e).split("\n").slice(0, 10).join("\n")}`);
   } finally {
     stop();
     beschaeftigt = false;
