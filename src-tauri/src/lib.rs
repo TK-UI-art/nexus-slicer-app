@@ -16,10 +16,6 @@ use profile::{NexusProfile, ProfileSource};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
 
-/// Beispielprofil, das beim ersten Start in den Profilordner gelegt wird.
-const BEISPIEL_PROFIL: &str = include_str!("../../profiles/beispiel-klipper.toml");
-/// Bettgröße, falls ein Profil keine angibt.
-const STANDARD_BETT: [f32; 2] = [235.0, 235.0];
 
 /// Grundordner der App (macOS: ~/Library/Application Support/Nexus Slicer).
 pub fn app_dir() -> PathBuf {
@@ -71,67 +67,32 @@ fn engine_status() -> EngineStatus {
 
 // ---------------------------------------------------------------- Profile
 
+/// Aus den OrcaSlicer-Quellen erzeugt (tools/orca_schema.py): alle Optionen und der Seitenaufbau.
+const ORCA_EINSTELLUNGEN: &str = include_str!("../orca/orca-einstellungen.json");
+/// Drucker-, Prozess- und Filamentprofile aller Hersteller mit Zuordnung.
+const ORCA_KATALOG: &str = include_str!("../orca/orca-katalog.json");
+/// Standardprofil beim ersten Start.
+const STANDARD_PROFIL: &str = include_str!("../../profiles/bambu-a1-mini.toml");
+
+#[tauri::command]
+fn orca_einstellungen() -> &'static str {
+    ORCA_EINSTELLUNGEN
+}
+
+#[tauri::command]
+fn orca_katalog() -> &'static str {
+    ORCA_KATALOG
+}
+
 #[derive(Serialize)]
 struct ProfilEintrag {
     name: String,
     pfad: String,
-    bett: [f32; 2],
-    hoehe: f32,
-    /// Bettgröße stammt aus dem Profil (sonst Standardwert).
-    bett_bekannt: bool,
-    schichthoehe: Option<f64>,
-    duese: Option<f64>,
-    filament: String,
-    duesentemperatur: Option<f64>,
-    betttemperatur: Option<f64>,
-    infill: Option<f64>,
-    wandlinien: Option<u32>,
+    basis: Option<profile::Basis>,
     fehler: Option<String>,
 }
 
-fn eintrag(pfad: &Path) -> ProfilEintrag {
-    let leer = |name: String, fehler: Option<String>| ProfilEintrag {
-        name,
-        pfad: pfad.display().to_string(),
-        bett: STANDARD_BETT,
-        hoehe: 250.0,
-        bett_bekannt: false,
-        schichthoehe: None,
-        duese: None,
-        filament: String::new(),
-        duesentemperatur: None,
-        betttemperatur: None,
-        infill: None,
-        wandlinien: None,
-        fehler,
-    };
-    match NexusProfile::load(pfad) {
-        Ok(p) => {
-            let bett = match (p.machine.bett_x, p.machine.bett_y) {
-                (Some(x), Some(y)) => Some([x as f32, y as f32]),
-                _ => None,
-            };
-            ProfilEintrag {
-                bett: bett.unwrap_or(STANDARD_BETT),
-                hoehe: p.machine.max_hoehe.unwrap_or(250.0) as f32,
-                bett_bekannt: bett.is_some(),
-                schichthoehe: p.process.schichthoehe,
-                duese: p.machine.duese,
-                filament: p.filament.basis.clone(),
-                duesentemperatur: p.filament.duesentemperatur,
-                betttemperatur: p.filament.betttemperatur,
-                infill: p.process.infill_prozent,
-                wandlinien: p.process.wandlinien,
-                ..leer(p.name, None)
-            }
-        }
-        Err(e) => leer(pfad.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(), Some(e.to_string())),
-    }
-}
-
-/// Alle Profile im Profilordner; legt beim ersten Mal das Beispielprofil an.
-#[tauri::command]
-fn profile_liste() -> Result<Vec<ProfilEintrag>, String> {
+fn profil_pfade() -> Result<Vec<PathBuf>, String> {
     let dir = profile_dir();
     fs::create_dir_all(&dir).map_err(fehler)?;
     let mut pfade: Vec<PathBuf> = fs::read_dir(&dir)
@@ -139,13 +100,93 @@ fn profile_liste() -> Result<Vec<ProfilEintrag>, String> {
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "toml"))
         .collect();
+    pfade.sort();
+    Ok(pfade)
+}
+
+/// Alle Profile im Profilordner; legt beim ersten Mal das Standardprofil an.
+#[tauri::command]
+fn profile_liste() -> Result<Vec<ProfilEintrag>, String> {
+    let mut pfade = profil_pfade()?;
     if pfade.is_empty() {
-        let p = dir.join("beispiel-klipper.toml");
-        fs::write(&p, BEISPIEL_PROFIL).map_err(fehler)?;
+        let p = profile_dir().join("bambu-a1-mini.toml");
+        fs::write(&p, STANDARD_PROFIL).map_err(fehler)?;
         pfade.push(p);
     }
-    pfade.sort();
-    Ok(pfade.iter().map(|p| eintrag(p)).collect())
+    Ok(pfade
+        .iter()
+        .map(|p| match NexusProfile::load(p) {
+            Ok(n) => ProfilEintrag { name: n.name.clone(), pfad: p.display().to_string(), basis: Some(n.basis()), fehler: None },
+            Err(e) => ProfilEintrag {
+                name: p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                pfad: p.display().to_string(),
+                basis: None,
+                fehler: Some(e.to_string()),
+            },
+        })
+        .collect())
+}
+
+#[derive(Serialize)]
+struct ProfilDetails {
+    name: String,
+    basis: profile::Basis,
+    aenderungen: profile::Aenderungen,
+}
+
+#[tauri::command]
+fn profil_details(pfad: String) -> Result<ProfilDetails, String> {
+    let p = NexusProfile::load(Path::new(&pfad)).map_err(fehler)?;
+    Ok(ProfilDetails { name: p.name.clone(), basis: p.basis(), aenderungen: p.aenderungen().map_err(fehler)? })
+}
+
+/// Dateiname aus einem Profilnamen (ohne Sonderzeichen, eindeutig im Profilordner).
+fn neuer_profilpfad(name: &str) -> PathBuf {
+    let slug: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'ä' => 'a',
+            'ö' => 'o',
+            'ü' => 'u',
+            'ß' => 's',
+            c if c.is_ascii_alphanumeric() => c,
+            _ => '-',
+        })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug = if slug.is_empty() { "profil".to_string() } else { slug };
+    let dir = profile_dir();
+    let mut p = dir.join(format!("{slug}.toml"));
+    let mut n = 2;
+    while p.exists() {
+        p = dir.join(format!("{slug}-{n}.toml"));
+        n += 1;
+    }
+    p
+}
+
+/// Speichert ein Profil. Ohne `pfad` wird eine neue Datei angelegt.
+#[tauri::command]
+fn profil_speichern(pfad: Option<String>, name: String, basis: profile::Basis, aenderungen: profile::Aenderungen) -> Result<String, String> {
+    let ziel = match pfad {
+        Some(p) => PathBuf::from(p),
+        None => neuer_profilpfad(&name),
+    };
+    NexusProfile::from_parts(&name, &basis, &aenderungen).map_err(fehler)?.save(&ziel).map_err(fehler)?;
+    Ok(ziel.display().to_string())
+}
+
+#[tauri::command]
+fn profil_loeschen(pfad: String) -> Result<(), String> {
+    let p = PathBuf::from(&pfad);
+    if p.parent() != Some(profile_dir().as_path()) {
+        return Err("Nur Profile im Profilordner können gelöscht werden".into());
+    }
+    fs::remove_file(p).map_err(fehler)
 }
 
 /// Kopiert eine Profildatei in den Profilordner (nach Prüfung).
@@ -163,6 +204,35 @@ fn profil_importieren(pfad: String) -> Result<String, String> {
 #[tauri::command]
 fn profilordner() -> String {
     profile_dir().display().to_string()
+}
+
+/// Vollständige Werte der Basisprofile, von Orca aufgelöst und zwischengespeichert.
+#[tauri::command]
+async fn orca_basis(basis: profile::Basis) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::hash::{Hash, Hasher};
+        let cli = OrcaCli::locate().map_err(fehler)?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&basis.maschine, &basis.prozess, &basis.filament, cli.binary.display().to_string()).hash(&mut h);
+        if let Ok(m) = fs::metadata(&cli.binary).and_then(|m| m.modified()) {
+            m.hash(&mut h);
+        }
+        let cache = app_dir().join("orca-basis").join(format!("{:016x}.json", h.finish()));
+        if let Ok(text) = fs::read_to_string(&cache) {
+            if let Ok(serde_json::Value::Object(m)) = serde_json::from_str(&text) {
+                return Ok(m);
+            }
+        }
+        let profil = NexusProfile::from_parts("Nexus Basis", &basis, &profile::Aenderungen::default()).map_err(fehler)?;
+        let m = cli.resolve(&ProfileSource::Nexus(profil), &app_dir().join("aufloesen")).map_err(fehler)?;
+        if let Some(d) = cache.parent() {
+            let _ = fs::create_dir_all(d);
+        }
+        let _ = fs::write(&cache, serde_json::to_string(&m).unwrap_or_default());
+        Ok(m)
+    })
+    .await
+    .map_err(fehler)?
 }
 
 // ---------------------------------------------------------------- Modelle
@@ -312,6 +382,12 @@ fn test_autoslice() -> bool {
     std::env::var_os("NEXUS_TEST_AUTOSLICE").is_some()
 }
 
+/// Nur für automatische Tests: öffnet beim Start ein Einstellungsfenster („prozess“, „filament“, „maschine“, „drucker“).
+#[tauri::command]
+fn test_fenster() -> Option<String> {
+    std::env::var("NEXUS_TEST_FENSTER").ok()
+}
+
 #[tauri::command]
 fn gcode_speichern(quelle: String, ziel: String) -> Result<(), String> {
     fs::copy(quelle, ziel).map(|_| ()).map_err(fehler)
@@ -325,7 +401,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             app_info,
             engine_status,
+            orca_einstellungen,
+            orca_katalog,
+            orca_basis,
             profile_liste,
+            profil_details,
+            profil_speichern,
+            profil_loeschen,
             profil_importieren,
             profilordner,
             modell_laden,
@@ -336,7 +418,8 @@ pub fn run() {
             gcode_vorschau,
             gcode_speichern,
             startdateien,
-            test_autoslice
+            test_autoslice,
+            test_fenster
         ])
         .run(tauri::generate_context!())
         .expect("Fehler beim Starten von Nexus Slicer");

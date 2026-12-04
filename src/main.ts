@@ -5,6 +5,9 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Lage, Schicht, TYP_FARBEN, TYP_NAMEN, Viewer } from "./viewer";
+import {
+  Art, Basis, Einstellungsfenster, Katalog, KatalogEintrag, Profilstand, anzeigeWert, katalog, passende, schema,
+} from "./einstellungen";
 
 // ------------------------------------------------------------------ Typen
 
@@ -14,19 +17,10 @@ interface EngineStatus {
   meldung: string;
 }
 
-interface Profil {
+interface ProfilEintrag {
   name: string;
   pfad: string;
-  bett: [number, number];
-  hoehe: number;
-  bett_bekannt: boolean;
-  schichthoehe: number | null;
-  duese: number | null;
-  filament: string;
-  duesentemperatur: number | null;
-  betttemperatur: number | null;
-  infill: number | null;
-  wandlinien: number | null;
+  basis: Basis | null;
   fehler: string | null;
 }
 
@@ -67,8 +61,9 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 const imTauri = "__TAURI_INTERNALS__" in window;
 
 const viewer = new Viewer($<HTMLCanvasElement>("cv"));
-let profile: Profil[] = [];
-let profilIndex = 0;
+let profile: ProfilEintrag[] = [];
+let stand: Profilstand | null = null;
+let fenster: Einstellungsfenster | null = null;
 let engine: EngineStatus | null = null;
 let objekte: PlattenObjekt[] = [];
 let auswahl: number | null = null;
@@ -78,7 +73,8 @@ let beschaeftigt = false;
 let modus: "vorbereiten" | "vorschau" = "vorbereiten";
 
 const zahl = (v: number, stellen = 1) => v.toLocaleString("de-DE", { maximumFractionDigits: stellen, minimumFractionDigits: 0 });
-const profil = (): Profil | undefined => profile[profilIndex];
+/** Druckbett des aktiven Profils (bis Orca geantwortet hat: Standardwerte). */
+const bettMass = () => (stand?.aktiv?.basisWerte ? stand.bett() : { w: 235, d: 235, h: 250, x0: 0, y0: 0 });
 
 function status(text: string, art: "fehler" | "info" = "fehler"): void {
   const s = $("status");
@@ -124,35 +120,68 @@ function kachel(html: string, gedrueckt: boolean, klick: () => void, extraKlasse
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
 
-// ------------------------------------------------------------------ 1 Drucker
+// ------------------------------------------------------------------ 1 Drucker, 2 Filament, 4 Druckeinstellungen
 
-async function ladeProfile(): Promise<void> {
-  profile = await invoke<Profil[]>("profile_liste");
-  const gemerkt = localStorage.getItem("nexus.profil");
-  const i = profile.findIndex((p) => p.pfad === gemerkt);
-  profilIndex = i >= 0 ? i : 0;
+const ICON_ZAHNRAD = `<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>`;
+const ICON_SPULE = `<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10.5" cy="10" r="7"/><circle cx="10.5" cy="10" r="2.2"/><path d="M10.5 17h6.5a3 3 0 0 1 3 3v1"/></svg>`;
+const ICON_REGLER = `<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 7h8M16 7h4M4 12h3M11 12h9M4 17h10M18 17h2"/><circle cx="14" cy="7" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="16" cy="17" r="2"/></svg>`;
+
+/** Zahnrad-Knopf in einer Kachel, der das Einstellungsfenster öffnet. */
+function zahnrad(art: Art, titel: string): HTMLButtonElement {
+  const g = document.createElement("button");
+  g.type = "button";
+  g.className = "gear";
+  g.title = titel;
+  g.innerHTML = ICON_ZAHNRAD;
+  g.addEventListener("click", (e) => {
+    e.stopPropagation();
+    fenster?.oeffne(art);
+  });
+  return g;
+}
+
+async function ladeProfile(waehlen?: string): Promise<void> {
+  profile = await invoke<ProfilEintrag[]>("profile_liste");
+  const gemerkt = waehlen ?? localStorage.getItem("nexus.profil");
+  const p = profile.find((x) => x.pfad === gemerkt && !x.fehler) ?? profile.find((x) => !x.fehler);
   zeigeProfile();
-  profilGeaendert();
+  if (p) await waehleProfil(p.pfad);
+}
+
+async function waehleProfil(pfad: string): Promise<void> {
+  if (!stand) return;
+  await stand.speichern();
+  localStorage.setItem("nexus.profil", pfad);
+  try {
+    await stand.lade(pfad);
+  } catch (e) {
+    status(`Profil konnte nicht geladen werden: ${e}`);
+  }
 }
 
 function zeigeProfile(): void {
   const box = $("profile");
   box.replaceChildren();
-  profile.forEach((p, i) => {
-    const klein = p.fehler ? "Fehler" : `${zahl(p.bett[0], 0)}×${zahl(p.bett[1], 0)}`;
-    const t = kachel(`${ICON_DRUCKER}<b>${esc(p.name)}</b><small>${klein}</small>`, i === profilIndex, () => {
-      profilIndex = i;
-      localStorage.setItem("nexus.profil", p.pfad);
-      zeigeProfile();
-      profilGeaendert();
+  const aktiv = stand?.aktiv?.pfad;
+  for (const p of profile) {
+    const istAktiv = p.pfad === aktiv;
+    let klein = p.fehler ? "Fehler" : "";
+    if (istAktiv && stand?.aktiv?.basisWerte) {
+      const b = bettMass();
+      klein = `${zahl(b.w, 0)}×${zahl(b.d, 0)}`;
+    }
+    const t = kachel(`${ICON_DRUCKER}<b>${esc(p.name)}</b><small>${klein}</small>`, istAktiv, () => {
+      if (!istAktiv && !p.fehler) waehleProfil(p.pfad);
     }, p.fehler ? "bad" : "");
-    if (p.fehler) t.title = p.fehler;
+    t.title = p.fehler ?? p.basis?.maschine ?? "";
+    if (istAktiv) t.append(zahnrad("maschine", "Druckereinstellungen"));
     box.append(t);
-  });
+  }
+  box.append(kachel(`${ICON_PLUS}<b>Drucker hinzufügen …</b>`, false, () => druckerWahl.oeffne(), "add"));
   box.append(kachel(`${ICON_PLUS}<b>Profil importieren …</b>`, false, importiereProfil, "add"));
-  const p = profil();
-  $("k1t").textContent = p ? p.name : "Drucker";
-  $("k1").classList.toggle("done", !!p && !p.fehler);
+  const a = stand?.aktiv;
+  $("k1t").textContent = a ? a.name : "Drucker";
+  $("k1").classList.toggle("done", !!a?.basisWerte);
 }
 
 async function importiereProfil(): Promise<void> {
@@ -160,47 +189,175 @@ async function importiereProfil(): Promise<void> {
   if (!datei || Array.isArray(datei)) return;
   try {
     const ziel = await invoke<string>("profil_importieren", { pfad: datei });
-    localStorage.setItem("nexus.profil", ziel);
-    await ladeProfile();
+    await ladeProfile(ziel);
     status("");
   } catch (e) {
     status(`Profil konnte nicht importiert werden: ${e}`);
   }
 }
 
-function profilGeaendert(): void {
-  const p = profil();
-  if (!p) return;
-  viewer.setzeBett(p.bett[0], p.bett[1], p.hoehe);
-  viewer.ansichtZuruecksetzen();
-  zeigeWerte();
-  pruefePlatte();
-  verwerfeErgebnis();
+let filterFilament = "";
+
+async function zeigeFilament(): Promise<void> {
+  const a = stand?.aktiv;
+  const box = $("filamente");
+  box.replaceChildren();
+  $("k2ft").textContent = a ? a.basis.filament.replace(/ @.*$/, "") : "Filament";
+  $("k2f").classList.toggle("done", !!a?.basisWerte);
+  if (!a) return;
+  const k = await katalog();
+  const liste = passende(k, k.filamente, a.basis.maschine);
+  const q = filterFilament.toLowerCase();
+  const treffer = liste.filter((f) => f.name !== a.basis.filament && (!q || f.name.toLowerCase().includes(q) || (f.typ ?? "").toLowerCase().includes(q)));
+  const aktuell = liste.find((f) => f.name === a.basis.filament) ?? { name: a.basis.filament, hersteller: "", drucker: [] };
+  const zeig = (f: KatalogEintrag, aktiv: boolean) => {
+    const t = kachel(`${ICON_SPULE}<b>${esc(f.name.replace(/ @.*$/, ""))}</b><small>${esc(f.typ ?? "")}</small>`, aktiv, () => {
+      if (!aktiv) stand?.setzeBasis("filament", f.name);
+    });
+    t.title = f.name;
+    if (aktiv) {
+      const n = stand?.anzahlAenderungen("filament") ?? 0;
+      if (n) t.classList.add("chg");
+      t.append(zahnrad("filament", "Filamenteinstellungen"));
+    }
+    box.append(t);
+  };
+  zeig(aktuell, true);
+  const max = q ? 40 : 6;
+  treffer.slice(0, max).forEach((f) => zeig(f, false));
+  const mehr = document.createElement("div");
+  mehr.className = "hint";
+  mehr.textContent = treffer.length > max ? `${treffer.length - max} weitere – Suche eingrenzen` : treffer.length ? "" : q ? "Kein passendes Filament gefunden." : "";
+  box.append(mehr);
 }
 
+$<HTMLInputElement>("filamentSuche").addEventListener("input", (e) => {
+  filterFilament = (e.target as HTMLInputElement).value.trim();
+  zeigeFilament();
+});
+
+async function zeigeProzess(): Promise<void> {
+  const a = stand?.aktiv;
+  const box = $("prozesse");
+  box.replaceChildren();
+  if (!a) return;
+  const k = await katalog();
+  const liste = passende(k, k.prozesse, a.basis.maschine)
+    .filter((p) => p.name === a.basis.prozess || p.drucker.length || !k.prozesse.some((x) => x.drucker.length))
+    .sort((x, y) => (parseFloat(x.schicht ?? "0") - parseFloat(y.schicht ?? "0")) || x.name.localeCompare(y.name));
+  if (!liste.some((p) => p.name === a.basis.prozess)) liste.unshift({ name: a.basis.prozess, hersteller: "", drucker: [] });
+  for (const p of liste) {
+    const aktiv = p.name === a.basis.prozess;
+    const t = kachel(`${ICON_REGLER}<b>${esc(p.name.replace(/ @.*$/, ""))}</b>`, aktiv, () => {
+      if (!aktiv) stand?.setzeBasis("prozess", p.name);
+    });
+    t.title = p.name;
+    if (aktiv && (stand?.anzahlAenderungen("prozess") ?? 0) > 0) t.classList.add("chg");
+    box.append(t);
+  }
+  $("k3").classList.toggle("done", !!a.basisWerte);
+  zeigeWerte();
+}
+
+/** Kurzübersicht der wichtigsten Werte; ein Klick öffnet das Einstellungsfenster. */
 function zeigeWerte(): void {
-  const p = profil();
   const kv = $("werte");
-  if (!p) {
-    kv.replaceChildren();
+  if (!stand?.aktiv?.basisWerte) {
+    kv.innerHTML = `<span>Werte</span><span>werden geladen …</span>`;
     return;
   }
+  const s = stand.schema;
   const zeilen: [string, string][] = [
-    ["Druckbett", `${zahl(p.bett[0], 0)} × ${zahl(p.bett[1], 0)} × ${zahl(p.hoehe, 0)} mm${p.bett_bekannt ? "" : " (Standard)"}`],
-    ["Düse", p.duese ? `${zahl(p.duese, 2)} mm` : "aus Orca-Profil"],
-    ["Schichthöhe", p.schichthoehe ? `${zahl(p.schichthoehe, 2)} mm` : "aus Orca-Profil"],
-    ["Wände", p.wandlinien != null ? String(p.wandlinien) : "aus Orca-Profil"],
-    ["Infill", p.infill != null ? `${zahl(p.infill, 0)} %` : "aus Orca-Profil"],
-    ["Filament", p.filament || "–"],
-    ["Düsentemperatur", p.duesentemperatur ? `${zahl(p.duesentemperatur, 0)} °C` : "aus Orca-Profil"],
-    ["Betttemperatur", p.betttemperatur != null ? `${zahl(p.betttemperatur, 0)} °C` : "aus Orca-Profil"],
+    ["layer_height", "Schichthöhe"],
+    ["wall_loops", "Wände"],
+    ["sparse_infill_density", "Infill"],
+    ["sparse_infill_pattern", "Füllmuster"],
+    ["enable_support", "Stützstrukturen"],
+    ["brim_type", "Rand (Brim)"],
+    ["nozzle_temperature", "Düsentemperatur"],
   ];
-  kv.innerHTML = zeilen.map(([k, v]) => `<span>${k}</span><span>${esc(v)}</span>`).join("");
-  $("werteHinweis").textContent = p.fehler
-    ? `Profil fehlerhaft: ${p.fehler}`
-    : "Werte stammen aus der Profildatei. Bearbeiten in der Oberfläche folgt in einer späteren Phase.";
-  $("k3").classList.toggle("done", !p.fehler);
+  kv.innerHTML = zeilen
+    .map(([k, l]) => `<span>${l}${stand!.geaendert(k) ? " •" : ""}</span><span>${esc(anzeigeWert(s.optionen[k], stand!.wert(k)))}</span>`)
+    .join("");
+  const n = stand.anzahlAenderungen("prozess");
+  $("werteHinweis").textContent = n ? `${n} eigene ${n === 1 ? "Änderung" : "Änderungen"} gegenüber „${stand.aktiv.basis.prozess}“` : "";
 }
+
+$("alleEinstellungen").addEventListener("click", () => fenster?.oeffne("prozess"));
+
+// ------------------------------------------------------------------ Drucker hinzufügen (Katalog)
+
+class DruckerWahl {
+  private el = document.createElement("div");
+  private q = "";
+  constructor() {
+    this.el.className = "fpan card";
+    this.el.hidden = true;
+    document.body.append(this.el);
+  }
+  async oeffne(): Promise<void> {
+    fenster?.schliessen();
+    this.q = "";
+    this.el.hidden = false;
+    await this.zeichne();
+    this.el.querySelector<HTMLInputElement>(".fsuche")?.focus();
+  }
+  private async zeichne(): Promise<void> {
+    const k: Katalog = await katalog();
+    const q = this.q.toLowerCase();
+    const treffer = k.drucker
+      .map((d, i) => ({ d, i }))
+      .filter(({ d }) => !q || `${d.hersteller} ${d.name}`.toLowerCase().includes(q))
+      .sort((a, b) => a.d.hersteller.localeCompare(b.d.hersteller) || a.d.name.localeCompare(b.d.name));
+    const gruppen = new Map<string, typeof treffer>();
+    for (const t of treffer.slice(0, 300)) {
+      const g = gruppen.get(t.d.hersteller) ?? [];
+      g.push(t);
+      gruppen.set(t.d.hersteller, g);
+    }
+    let html = `<div class="fph"><b>Drucker hinzufügen</b><button type="button" class="fpx" data-x aria-label="Schließen">✕</button></div>`;
+    html += `<div class="ftool"><input type="search" class="fsuche" placeholder="Drucker suchen, z. B. A1 mini" value="${esc(this.q)}"></div>`;
+    html += `<div class="fbody">`;
+    if (!treffer.length) html += `<p class="empty">Kein Drucker gefunden.</p>`;
+    for (const [h, liste] of gruppen) {
+      html += `<fieldset class="grp"><legend>${esc(h === "BBL" ? "Bambu Lab" : h)}</legend>`;
+      html += liste.map(({ d, i }) => `<button type="button" class="dw" data-i="${i}">${esc(d.name)}</button>`).join("");
+      html += `</fieldset>`;
+    }
+    if (treffer.length > 300) html += `<p class="empty">${treffer.length - 300} weitere – Suche eingrenzen.</p>`;
+    html += `</div><div class="fpf"><span class="fpn">${k.drucker.length} Drucker aus OrcaSlicer</span></div>`;
+    this.el.innerHTML = html;
+    this.el.querySelector("[data-x]")?.addEventListener("click", () => (this.el.hidden = true));
+    const s = this.el.querySelector<HTMLInputElement>(".fsuche")!;
+    s.addEventListener("input", async () => {
+      this.q = s.value.trim();
+      await this.zeichne();
+      const n = this.el.querySelector<HTMLInputElement>(".fsuche")!;
+      n.focus();
+      n.setSelectionRange(n.value.length, n.value.length);
+    });
+    for (const b of this.el.querySelectorAll<HTMLButtonElement>(".dw")) b.addEventListener("click", () => this.anlegen(k, Number(b.dataset.i)));
+  }
+  private async anlegen(k: Katalog, i: number): Promise<void> {
+    const d = k.drucker[i];
+    const prozesse = passende(k, k.prozesse, d.name);
+    const filamente = passende(k, k.filamente, d.name);
+    const basis: Basis = {
+      maschine: d.name,
+      prozess: prozesse.find((p) => p.name === d.standard_prozess)?.name ?? prozesse[0]?.name ?? d.standard_prozess,
+      filament: filamente.find((f) => f.name === d.standard_filament)?.name ?? filamente[0]?.name ?? d.standard_filament,
+    };
+    const name = `${d.modell || d.name.replace(/ \d\.\d+ nozzle$/, "")}${d.duese ? ` (${d.duese.replace(".", ",")} mm)` : ""}`;
+    try {
+      const pfad = await invoke<string>("profil_speichern", { pfad: null, name, basis, aenderungen: { maschine: {}, prozess: {}, filament: {} } });
+      this.el.hidden = true;
+      await ladeProfile(pfad);
+    } catch (e) {
+      status(`Drucker konnte nicht angelegt werden: ${e}`);
+    }
+  }
+}
+const druckerWahl = new DruckerWahl();
 
 async function zeigeEngine(): Promise<void> {
   const box = $("engine");
@@ -248,8 +405,7 @@ async function ladeDateien(pfade: string[]): Promise<void> {
   for (const p of profilDateien) {
     try {
       const ziel = await invoke<string>("profil_importieren", { pfad: p });
-      localStorage.setItem("nexus.profil", ziel);
-      await ladeProfile();
+      await ladeProfile(ziel);
     } catch (e) {
       status(`Profil konnte nicht importiert werden: ${e}`);
     }
@@ -297,8 +453,7 @@ function halbmass(o: PlattenObjekt): [number, number] {
 
 /** Sucht spiralförmig um die Bettmitte einen freien Platz (5 mm Abstand). */
 function freiePosition(o: PlattenObjekt): void {
-  const p = profil();
-  const [bw, bd] = p ? p.bett : [235, 235];
+  const { w: bw, d: bd } = bettMass();
   const [hw, hd] = halbmass(o);
   const andere = objekte.filter((x) => x !== o);
   const abstand = 5;
@@ -330,8 +485,7 @@ function freiePosition(o: PlattenObjekt): void {
 /** Reihenweise anordnen und als Block auf dem Bett zentrieren. */
 function anordnen(): void {
   if (!objekte.length) return;
-  const p = profil();
-  const [bw, bd] = p ? p.bett : [235, 235];
+  const { w: bw, d: bd } = bettMass();
   const abstand = 5;
   const sortiert = [...objekte].sort((a, b) => halbmass(b)[1] - halbmass(a)[1]);
   const reihen: { teile: PlattenObjekt[]; breite: number; tiefe: number }[] = [];
@@ -367,9 +521,7 @@ function anordnen(): void {
 
 /** Prüft, ob alle Modelle in den Bauraum passen; markiert Ausreißer rot. */
 function pruefePlatte(): boolean {
-  const p = profil();
-  const [bw, bd] = p ? p.bett : [235, 235];
-  const h = p ? p.hoehe : 250;
+  const { w: bw, d: bd, h } = bettMass();
   const schlecht = new Set<number>();
   for (const o of objekte) {
     const u = viewer.umriss(o.id);
@@ -506,9 +658,10 @@ function wackeln(text: string, karte?: string): void {
 
 async function slicen(): Promise<void> {
   if (beschaeftigt) return;
-  const p = profil();
+  const p = stand?.aktiv;
   if (!imTauri) return wackeln("Slicen geht nur in der Desktop-App.");
-  if (!p || p.fehler) return wackeln("Bitte zuerst ein gültiges Druckerprofil wählen.", "k1");
+  if (!p) return wackeln("Bitte zuerst ein gültiges Druckerprofil wählen.", "k1");
+  await stand!.speichern();
   if (!objekte.length) return wackeln("Bitte zuerst ein Modell auf die Platte legen.", "k2");
   if (!pruefePlatte()) return wackeln("Mindestens ein Modell liegt außerhalb des Bauraums (rot markiert).");
   if (engine && !engine.gefunden) return wackeln(`OrcaSlicer nicht gefunden. ${engine.meldung}`, "k1");
@@ -678,11 +831,34 @@ async function start(): Promise<void> {
     return;
   }
   $("version").textContent = await invoke<string>("app_info");
+  const sch = await schema();
+  stand = new Profilstand(sch);
+  fenster = new Einstellungsfenster(stand, sch);
+  let letztesBett = "";
+  stand.onFehler = (t) => status(t);
+  stand.onAenderung = () => {
+    const b = bettMass();
+    const sig = `${b.w}x${b.d}x${b.h}`;
+    if (sig !== letztesBett && stand?.aktiv?.basisWerte) {
+      letztesBett = sig;
+      viewer.setzeBett(b.w, b.d, b.h);
+      viewer.ansichtZuruecksetzen();
+    }
+    zeigeProfile();
+    zeigeFilament();
+    zeigeProzess();
+    fenster?.aktualisiere();
+    pruefePlatte();
+    verwerfeErgebnis();
+  };
   await Promise.all([zeigeEngine(), ladeProfile().catch((e) => status(`Profile konnten nicht geladen werden: ${e}`))]);
 
   const startDateien = await invoke<string[]>("startdateien");
   if (startDateien.length) await ladeDateien(startDateien);
   if (startDateien.length && (await invoke<boolean>("test_autoslice"))) await slicen();
+  const testFenster = await invoke<string | null>("test_fenster");
+  if (testFenster === "drucker") druckerWahl.oeffne();
+  else if (testFenster) setTimeout(() => fenster?.oeffne(testFenster as Art), 1500);
 
   const stage = $("stage");
   await getCurrentWebview().onDragDropEvent((e) => {

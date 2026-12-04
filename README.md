@@ -13,6 +13,19 @@ Bedienung, Profilen und einer Klipper-bewussten Bewegungsplanung.
 
 Profile liegen als TOML-Dateien im Profilordner (macOS: `~/Library/Application Support/Nexus Slicer/profile`).
 
+## Orca-Einstellungen (Liste, Seiten, Katalog)
+
+`src-tauri/orca/orca-einstellungen.json` (alle Optionen mit Typ, Grenzen, Auswahlwerten, deutschen Texten und dem
+Seitenaufbau der Orca-Oberfläche) und `src-tauri/orca/orca-katalog.json` (Drucker, Prozesse, Filamente aller Hersteller)
+werden aus den OrcaSlicer-Quellen erzeugt:
+
+```sh
+git clone --depth 1 --branch v2.5.3 https://github.com/OrcaSlicer/OrcaSlicer orca
+python3 tools/orca_schema.py orca src-tauri/orca
+```
+
+Die Werte eines Profils löst Orca selbst auf (`--export-settings -`); Nexus speichert nur die eigenen Änderungen.
+
 ## Profile
 
 Eigene Profile sind TOML-Dateien mit deutschen Schlüsseln (Beispiel: `profiles/beispiel-klipper.toml`).

@@ -102,12 +102,27 @@ pub fn default_nexus_data_dir() -> PathBuf {
     base.unwrap_or_else(std::env::temp_dir).join("orca-daten")
 }
 
-/// Ziel für `system/`: Systemprofile der Orca-Oberfläche, sonst die mitgelieferten.
+/// Anzahl der Herstellerpakete (`*.json`/`*.opc` auf oberster Ebene) in einem Profilordner.
+fn vendor_count(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .map(|it| {
+            it.filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|x| x == "json" || x == "opc") && e.path().is_file())
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Ziel für `system/`: die Systemprofile der Orca-Oberfläche (gleicher Stand wie dort),
+/// sofern sie mindestens so vollständig sind wie die mit Orca ausgelieferten – die Oberfläche
+/// legt mitunter nur die eingerichteten Hersteller an. Sonst die ausgelieferten.
 pub fn choose_system_source(binary: &Path) -> Option<PathBuf> {
-    orca_gui_data_dir()
-        .map(|d| d.join("system"))
-        .filter(|s| s.join("OrcaFilamentLibrary.json").is_file() || s.join("Custom.json").is_file())
-        .or_else(|| bundled_profiles_dir(binary))
+    let gui = orca_gui_data_dir().map(|d| d.join("system")).filter(|s| vendor_count(s) > 0);
+    let bundled = bundled_profiles_dir(binary);
+    match (gui, bundled) {
+        (Some(g), Some(b)) => Some(if vendor_count(&g) >= vendor_count(&b) { g } else { b }),
+        (g, b) => g.or(b),
+    }
 }
 
 /// Richtet `data_dir/system` als Verweis auf `source` ein (unter Windows als Kopie).

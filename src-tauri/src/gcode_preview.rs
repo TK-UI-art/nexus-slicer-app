@@ -132,6 +132,13 @@ pub fn parse(text: &str) -> Preview {
             } else if let Some(v) = comment_value(line, "estimated printing time (normal mode)") {
                 p.info.druckzeit = Some(v.to_string());
                 p.info.druckzeit_s = parse_duration(v);
+            } else if let Some(pos) = line.find("total estimated time:") {
+                // Bambu-Variante: "; model printing time: 28m 40s; total estimated time: 34m 3s"
+                if p.info.druckzeit.is_none() {
+                    let v = line[pos + "total estimated time:".len()..].split(';').next().unwrap_or("").trim();
+                    p.info.druckzeit = Some(v.to_string());
+                    p.info.druckzeit_s = parse_duration(v);
+                }
             } else if let Some(v) = comment_value(line, "filament used [mm]") {
                 p.info.filament_m = v.split(',').filter_map(|s| s.trim().parse::<f64>().ok()).reduce(|a, b| a + b).map(|mm| mm / 1000.0);
             } else if let Some(v) = comment_value(line, "filament used [g]") {
@@ -302,6 +309,12 @@ G2 X35 Y30 I5 J0 E0.3
     fn ohne_layer_markierungen_nach_z() {
         let g = "M83\nG1 Z0.2\nG1 X1 Y0 E1\nG1 Z0.4\nG1 X2 Y0 E1\nG1 Z0.6\nG1 X3 Y0 E1\n";
         assert_eq!(parse(g).layers.len(), 3);
+    }
+
+    #[test]
+    fn druckzeit_im_bambu_format() {
+        let p = parse("; model printing time: 28m 40s; total estimated time: 34m 3s\nM83\n");
+        assert_eq!(p.info.druckzeit_s, Some(34 * 60 + 3));
     }
 
     #[test]

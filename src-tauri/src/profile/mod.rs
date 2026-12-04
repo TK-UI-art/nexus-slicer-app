@@ -90,7 +90,7 @@ pub struct MachineProfile {
     pub start_gcode: Option<String>,
     pub end_gcode: Option<String>,
     /// Beliebige weitere Orca-Schlüssel, unverändert übernommen.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub orca: BTreeMap<String, toml::Value>,
 }
 
@@ -103,7 +103,7 @@ pub struct ProcessProfile {
     pub wandlinien: Option<u32>,
     /// Infill in Prozent (0–100).
     pub infill_prozent: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub orca: BTreeMap<String, toml::Value>,
 }
 
@@ -115,7 +115,7 @@ pub struct FilamentProfile {
     pub duesentemperatur_erste_schicht: Option<f64>,
     pub betttemperatur: Option<f64>,
     pub betttemperatur_erste_schicht: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub orca: BTreeMap<String, toml::Value>,
 }
 
@@ -149,7 +149,110 @@ fn header(kind: &str, name: &str, basis: &str) -> Map<String, Value> {
     m
 }
 
+/// Schlüssel, die nur Verwaltungsdaten eines Orca-Profils sind, keine Einstellungen.
+pub const META_KEYS: &[&str] = &[
+    "type", "name", "inherits", "from", "instantiation", "version",
+    "printer_settings_id", "print_settings_id", "filament_settings_id",
+];
+
+/// Basisprofile (Orca-Systemprofile) je Profilart.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Basis {
+    pub maschine: String,
+    pub prozess: String,
+    pub filament: String,
+}
+
+/// Eigene Änderungen gegenüber den Basisprofilen, als Orca-Schlüssel und -Werte.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Aenderungen {
+    #[serde(default)]
+    pub maschine: Map<String, Value>,
+    #[serde(default)]
+    pub prozess: Map<String, Value>,
+    #[serde(default)]
+    pub filament: Map<String, Value>,
+}
+
+fn ohne_meta(v: Value) -> Map<String, Value> {
+    match v {
+        Value::Object(mut m) => {
+            for k in META_KEYS {
+                m.remove(*k);
+            }
+            m
+        }
+        _ => Map::new(),
+    }
+}
+
+fn als_toml(m: &Map<String, Value>) -> Result<BTreeMap<String, toml::Value>, ProfileError> {
+    m.iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| toml::Value::try_from(v).map(|t| (k.clone(), t)).map_err(|e| ProfileError::Invalid(format!("{k}: {e}"))))
+        .collect()
+}
+
 impl NexusProfile {
+    /// Neues Profil aus Basisprofilen und Änderungen (alle als Orca-Schlüssel).
+    pub fn from_parts(name: &str, basis: &Basis, aenderungen: &Aenderungen) -> Result<Self, ProfileError> {
+        Ok(NexusProfile {
+            name: name.to_string(),
+            machine: MachineProfile {
+                basis: basis.maschine.clone(),
+                bett_x: None,
+                bett_y: None,
+                max_hoehe: None,
+                duese: None,
+                start_gcode: None,
+                end_gcode: None,
+                orca: als_toml(&aenderungen.maschine)?,
+            },
+            process: ProcessProfile {
+                basis: basis.prozess.clone(),
+                schichthoehe: None,
+                erste_schicht: None,
+                wandlinien: None,
+                infill_prozent: None,
+                orca: als_toml(&aenderungen.prozess)?,
+            },
+            filament: FilamentProfile {
+                basis: basis.filament.clone(),
+                duesentemperatur: None,
+                duesentemperatur_erste_schicht: None,
+                betttemperatur: None,
+                betttemperatur_erste_schicht: None,
+                orca: als_toml(&aenderungen.filament)?,
+            },
+        })
+    }
+
+    pub fn basis(&self) -> Basis {
+        Basis { maschine: self.machine.basis.clone(), prozess: self.process.basis.clone(), filament: self.filament.basis.clone() }
+    }
+
+    /// Alle eigenen Werte (typisierte Felder und freie Orca-Schlüssel) als Orca-Schlüssel.
+    pub fn aenderungen(&self) -> Result<Aenderungen, ProfileError> {
+        Ok(Aenderungen {
+            maschine: ohne_meta(self.machine_json()?),
+            prozess: ohne_meta(self.process_json()?),
+            filament: ohne_meta(self.filament_json()?),
+        })
+    }
+
+    pub fn to_toml_string(&self) -> Result<String, ProfileError> {
+        let body = toml::to_string_pretty(self).map_err(|e| ProfileError::Invalid(e.to_string()))?;
+        Ok(format!("# Nexus-Slicer-Profil. Jeder Abschnitt erbt von einem OrcaSlicer-Systemprofil („basis“);\n# unter [abschnitt.orca] stehen nur die eigenen Änderungen.\n\n{body}"))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), ProfileError> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(path, self.to_toml_string()?)?;
+        Ok(())
+    }
+
     pub fn from_toml_str(s: &str) -> Result<Self, String> {
         toml::from_str(s).map_err(|e| e.to_string())
     }
@@ -296,6 +399,32 @@ basis = "Generic PLA @System"
         assert!(p.process_json().is_err());
         p.machine.bett_y = None;
         assert!(p.machine_json().is_err());
+    }
+
+    #[test]
+    fn teile_und_aenderungen_hin_und_zurueck() {
+        let basis = Basis { maschine: "Bambu Lab A1 mini 0.4 nozzle".into(), prozess: "0.20mm Standard @BBL A1M".into(), filament: "Bambu PLA Basic @BBL A1M".into() };
+        let mut a = Aenderungen::default();
+        a.prozess.insert("layer_height".into(), json!("0.16"));
+        a.prozess.insert("enable_support".into(), json!("1"));
+        a.filament.insert("nozzle_temperature".into(), json!(["225"]));
+        let p = NexusProfile::from_parts("A1 mini Test", &basis, &a).unwrap();
+        let text = p.to_toml_string().unwrap();
+        let zurueck = NexusProfile::from_toml_str(&text).unwrap();
+        assert_eq!(zurueck, p);
+        assert_eq!(zurueck.basis(), basis);
+        let aa = zurueck.aenderungen().unwrap();
+        assert_eq!(aa, a, "nur die Änderungen, keine Verwaltungsschlüssel");
+        assert!(!text.contains("bett_x"), "leere Felder werden nicht geschrieben");
+    }
+
+    #[test]
+    fn typisierte_felder_werden_zu_aenderungen() {
+        let p = NexusProfile::from_toml_str(BEISPIEL).unwrap();
+        let a = p.aenderungen().unwrap();
+        assert_eq!(a.prozess["layer_height"], "0.2");
+        assert_eq!(a.filament["nozzle_temperature"], json!(["215"]));
+        assert!(a.maschine.get("inherits").is_none());
     }
 
     #[test]
