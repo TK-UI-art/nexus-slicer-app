@@ -2,6 +2,7 @@ pub mod engine;
 pub mod gcode_compare;
 pub mod gcode_preview;
 pub mod mesh;
+pub mod schnitt;
 pub mod profile;
 
 use std::collections::{BTreeMap, HashMap};
@@ -238,6 +239,7 @@ async fn orca_basis(basis: profile::Basis) -> Result<serde_json::Map<String, ser
 // ---------------------------------------------------------------- Modelle
 
 #[derive(Serialize)]
+#[derive(Clone)]
 struct ModellInfo {
     id: u32,
     name: String,
@@ -284,6 +286,43 @@ fn modell_geometrie(id: u32, state: State<'_, AppState>) -> Result<tauri::ipc::R
     let m = modelle.get(&id).ok_or("Modell nicht gefunden")?;
     let bytes: Vec<u8> = m.mesh.flat_positions().iter().flat_map(|v| v.to_le_bytes()).collect();
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[derive(Serialize)]
+struct SchnittTeil {
+    info: ModellInfo,
+    /// Mitte der Hälfte auf der Platte (Weltkoordinaten), damit sie dort bleibt, wo sie war.
+    x: f32,
+    y: f32,
+    oben: bool,
+}
+
+#[derive(Serialize)]
+struct SchnittAntwort {
+    teile: Vec<SchnittTeil>,
+    dicht: bool,
+}
+
+/// Schneidet ein Modell (mit seiner Lage) waagrecht in der Höhe `z` (Plattenkoordinaten).
+#[tauri::command]
+fn schneiden(id: u32, matrix: [f32; 12], z: f32, state: State<'_, AppState>) -> Result<SchnittAntwort, String> {
+    let (name, m) = {
+        let modelle = state.modelle.lock().unwrap();
+        let m = modelle.get(&id).ok_or("Modell nicht gefunden")?;
+        (m.name.clone(), m.mesh.clone())
+    };
+    let v = matrix;
+    let lage = mesh::Matrix([[v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]], [v[9], v[10], v[11]]]);
+    let s = schnitt::schneide(&m, &lage, z).ok_or("Die Schnittebene trifft das Modell nicht.")?;
+    let mut teile = Vec::new();
+    for (mut netz, oben, zusatz) in [(s.unten, false, "unten"), (s.oben, true, "oben")] {
+        let Some(b) = netz.bounds() else { continue };
+        let (x, y) = ((b.min[0] + b.max[0]) / 2.0, (b.min[1] + b.max[1]) / 2.0);
+        netz.normalize();
+        let info = registrieren(&state, format!("{name} ({zusatz})"), netz);
+        teile.push(SchnittTeil { info, x, y, oben });
+    }
+    Ok(SchnittAntwort { teile, dicht: s.dicht })
 }
 
 /// Erzeugt einen Grundkörper (Würfel, Zylinder, Kugel) als Modell, z. B. für Modifier.
@@ -509,6 +548,7 @@ pub fn run() {
             modell_geometrie,
             modell_entfernen,
             grundkoerper,
+            schneiden,
             projekt_speichern,
             projekt_oeffnen,
             platte_slicen,

@@ -36,7 +36,7 @@ export const TEIL_FARBEN: Record<TeilTyp, string> = {
   support_enforcer: "#2f8be8",
 };
 
-export type Werkzeug = "verschieben" | "drehen" | "skalieren" | "flaeche" | null;
+export type Werkzeug = "verschieben" | "drehen" | "skalieren" | "flaeche" | "schneiden" | null;
 
 /** Farben je Linientyp (Index wie TYPE_NAMES im Rust-Teil). */
 export const TYP_FARBEN = [
@@ -97,9 +97,12 @@ export class Viewer {
   /** Teile (Modifier usw.) als Kinder ihres Objektnetzes, Schlüssel = eindeutige Teilnummer. */
   private teile = new Map<number, { mesh: THREE.Mesh; hz: number; obj: number; typ: TeilTyp }>();
   private ausgewaehltTeil: number | null = null;
+  private schnittEbene: THREE.Mesh;
 
   /** Wird bei Auswahl (oder Abwahl mit null) aufgerufen; `teil` = angeklicktes Teil. */
   onAuswahl: (id: number | null, teil: number | null) => void = () => {};
+  /** Schneiden: Klick auf ein Modell setzt die Schnitthöhe. */
+  onSchnittHoehe: (z: number) => void = () => {};
   /** Während ein Teil mit dem Griff bewegt wird. */
   onTeilLage: (obj: number, teil: number, lage: TeilLage) => void = () => {};
   /** Eine Bearbeitung (Ziehen, Griff, Auf Fläche legen) beginnt – Zeitpunkt für „Rückgängig“. */
@@ -156,6 +159,19 @@ export class Viewer {
     this.flaechenMarke.visible = false;
     this.flaechenMarke.renderOrder = 10;
     this.scene.add(this.flaechenMarke);
+
+    this.schnittEbene = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.MeshBasicMaterial({ color: "#69e84a", transparent: true, opacity: 0.4, side: THREE.DoubleSide, depthWrite: false }),
+    );
+    const rand = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.PlaneGeometry(1, 1)),
+      new THREE.LineBasicMaterial({ color: "#2f8a1a" }),
+    );
+    this.schnittEbene.add(rand);
+    this.schnittEbene.visible = false;
+    this.schnittEbene.renderOrder = 5;
+    this.scene.add(this.schnittEbene);
 
     new ResizeObserver(() => this.groesse()).observe(canvas);
     canvas.addEventListener("pointerdown", (e) => this.druck(e));
@@ -438,11 +454,27 @@ export class Viewer {
 
   // ------------------------------------------------------------ Werkzeuge
 
+  /** Zeigt die Schnittebene in Höhe `z` um das Modell `id` (null = ausblenden). */
+  zeigeSchnitt(id: number | null, z = 0): void {
+    const u = id === null ? null : this.umriss(id);
+    if (!u) {
+      this.schnittEbene.visible = false;
+      this.render();
+      return;
+    }
+    const rand = 8;
+    this.schnittEbene.scale.set(u.max.x - u.min.x + 2 * rand, u.max.y - u.min.y + 2 * rand, 1);
+    this.schnittEbene.position.set((u.min.x + u.max.x) / 2, (u.min.y + u.max.y) / 2, z);
+    this.schnittEbene.visible = this.modus === "vorbereiten";
+    this.render();
+  }
+
   setzeWerkzeug(w: Werkzeug): void {
     this.werkzeug = w;
     this.flaechenMarke.visible = false;
     this.aktualisiereGizmo();
-    this.canvas.style.cursor = w === "flaeche" ? "crosshair" : "grab";
+    this.canvas.style.cursor = w === "flaeche" || w === "schneiden" ? "crosshair" : "grab";
+    if (w !== "schneiden") this.schnittEbene.visible = false;
     this.render();
   }
 
@@ -587,6 +619,16 @@ export class Viewer {
     if (this.modus !== "vorbereiten" || e.button !== 0) return;
     // Ein Griff wurde getroffen: Das übernimmt TransformControls.
     if (this.gizmo.object && this.gizmo.axis !== null) return;
+    if (this.werkzeug === "schneiden") {
+      this.strahl(e);
+      const o = this.ausgewaehlt === null ? undefined : this.modelle.get(this.ausgewaehlt);
+      const hit = o && this.raycaster.intersectObject(o.mesh, false)[0];
+      if (hit) {
+        this.onSchnittHoehe(Math.round(hit.point.z * 10) / 10);
+        this.druckPunkt = null;
+        return;
+      }
+    }
     if (this.werkzeug === "flaeche") {
       const t = this.trefferFlaeche(e);
       if (t) {
@@ -661,6 +703,7 @@ export class Viewer {
     for (const o of this.modelle.values()) o.mesh.visible = m === "vorbereiten";
     this.vorschauGruppe.visible = m === "vorschau";
     this.flaechenMarke.visible = false;
+    if (m !== "vorbereiten") this.schnittEbene.visible = false;
     this.aktualisiereGizmo();
     this.canvas.style.cursor = "grab";
     this.render();

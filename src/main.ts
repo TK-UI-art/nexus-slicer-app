@@ -814,7 +814,8 @@ let gleichmaessig = true;
 function zeigeAuswahl(): void {
   const z = ziel();
   const o = z?.o;
-  $("epop").hidden = !o || modus !== "vorbereiten";
+  zeigeSchnittPanel();
+  $("epop").hidden = !o || modus !== "vorbereiten" || werkzeug === "schneiden";
   for (const b of ["bRotL", "bRotR", "bDup", "bDel"]) $<HTMLButtonElement>(b).disabled = !o;
   $<HTMLButtonElement>("bArr").disabled = !objekte.length;
   $<HTMLButtonElement>("bUndo").disabled = !rueck.length;
@@ -960,9 +961,11 @@ let werkzeug: Werkzeug = null;
 function setzeWerkzeug(w: Werkzeug): void {
   werkzeug = werkzeug === w ? null : w;
   viewer.setzeWerkzeug(werkzeug);
-  for (const [id, x] of [["bMov", "verschieben"], ["bRot", "drehen"], ["bSkal", "skalieren"], ["bFl", "flaeche"]] as const) {
+  for (const [id, x] of [["bMov", "verschieben"], ["bRot", "drehen"], ["bSkal", "skalieren"], ["bFl", "flaeche"], ["bCut", "schneiden"]] as const) {
     $(id).setAttribute("aria-pressed", String(werkzeug === x));
   }
+  if (werkzeug === "schneiden" && auswahlTeil !== null) waehle(auswahl);
+  zeigeAuswahl();
   if (werkzeug === "flaeche") status("Auf Fläche legen: die Fläche anklicken, die unten liegen soll.", "info");
   else if ($("status").textContent?.startsWith("Auf Fläche")) status("", "info");
 }
@@ -1038,6 +1041,7 @@ $("bMov").addEventListener("click", () => setzeWerkzeug("verschieben"));
 $("bRot").addEventListener("click", () => setzeWerkzeug("drehen"));
 $("bSkal").addEventListener("click", () => setzeWerkzeug("skalieren"));
 $("bFl").addEventListener("click", () => setzeWerkzeug("flaeche"));
+$("bCut").addEventListener("click", () => setzeWerkzeug("schneiden"));
 $("bRotL").addEventListener("click", () => dreheUm("z", 90));
 $("bRotR").addEventListener("click", () => dreheUm("z", -90));
 $("bDup").addEventListener("click", kopiereAuswahl);
@@ -1063,11 +1067,99 @@ window.addEventListener("keydown", (e) => {
   else if (k === "r") setzeWerkzeug("drehen");
   else if (k === "s") setzeWerkzeug("skalieren");
   else if (k === "f") setzeWerkzeug("flaeche");
+  else if (k === "c") setzeWerkzeug("schneiden");
   else if (k === "a") {
     if (!beschaeftigt) anordnen();
   } else return;
   e.preventDefault();
 });
+
+// ------------------------------------------------------------------ Schneiden
+
+let schnittZ = 0;
+let schnittVon: number | null = null;
+
+function zeigeSchnittPanel(): void {
+  const o = objekte.find((x) => x.id === auswahl);
+  const an = werkzeug === "schneiden" && !!o && modus === "vorbereiten";
+  $("cpop").hidden = !an;
+  if (!an || !o) {
+    viewer.zeigeSchnitt(null);
+    return;
+  }
+  const u = viewer.umriss(o.id);
+  if (!u) return;
+  const hoehe = Math.round(u.max.z * 10) / 10;
+  if (schnittVon !== o.id || schnittZ <= 0 || schnittZ >= hoehe) schnittZ = Math.round((hoehe / 2) * 10) / 10;
+  schnittVon = o.id;
+  const r = $<HTMLInputElement>("cR");
+  r.max = String(hoehe);
+  r.value = String(schnittZ);
+  const f = $<HTMLInputElement>("cZ");
+  if (document.activeElement !== f) f.value = String(schnittZ);
+  $("cName").textContent = `Schneiden · ${o.name}`;
+  viewer.zeigeSchnitt(o.id, schnittZ);
+}
+
+function setzeSchnittZ(z: number): void {
+  if (!Number.isFinite(z)) return;
+  schnittZ = Math.round(z * 10) / 10;
+  zeigeSchnittPanel();
+}
+
+$("cR").addEventListener("input", (e) => setzeSchnittZ(Number((e.target as HTMLInputElement).value)));
+$("cZ").addEventListener("change", (e) => setzeSchnittZ(zahlAus(e.target as HTMLInputElement)));
+viewer.onSchnittHoehe = (z) => setzeSchnittZ(z);
+
+interface SchnittAntwort {
+  teile: { info: ModellInfo; x: number; y: number; oben: boolean }[];
+  dicht: boolean;
+}
+
+async function schneide(): Promise<void> {
+  const o = objekte.find((x) => x.id === auswahl);
+  if (!o || beschaeftigt) return;
+  const behalten = { unten: $<HTMLInputElement>("cUnten").checked, oben: $<HTMLInputElement>("cOben").checked };
+  if (!behalten.unten && !behalten.oben) return status("Mindestens eine Hälfte behalten.");
+  let a: SchnittAntwort;
+  try {
+    a = await invoke<SchnittAntwort>("schneiden", { id: o.id, matrix: viewer.matrix3mf(o.id), z: schnittZ });
+  } catch (e) {
+    return status(`Schneiden fehlgeschlagen: ${e}`);
+  }
+  merke();
+  objekte = objekte.filter((x) => x !== o);
+  viewer.entferneModell(o.id);
+  const neu: PlattenObjekt[] = [];
+  for (const t of a.teile) {
+    if (t.oben ? !behalten.oben : !behalten.unten) continue;
+    const lage = neueLage(t.x, t.y);
+    if ($<HTMLInputElement>(t.oben ? "cDrehO" : "cDrehU").checked) lage.q = [1, 0, 0, 0]; // 180° um X
+    const obj: PlattenObjekt = { ...t.info, lage, einstellungen: structuredClone(o.einstellungen), teile: [] };
+    objekte.push(obj);
+    viewer.fuegeModellHinzu(obj.id, await geometrie(obj.id), lage);
+    obj.lage = viewer.lage(obj.id) ?? lage;
+    neu.push(obj);
+  }
+  // Die obere Hälfte bekommt einen freien Platz, wenn sie sich mit etwas überschneidet.
+  for (const n of neu.filter((_, i) => i > 0 || neu.length === 1)) {
+    const u = viewer.umriss(n.id)!;
+    const stoesst = objekte.some((q) => {
+      if (q === n) return false;
+      const v = viewer.umriss(q.id)!;
+      return u.min.x < v.max.x + 2 && u.max.x > v.min.x - 2 && u.min.y < v.max.y + 2 && u.max.y > v.min.y - 2;
+    });
+    if (stoesst) freiePosition(n);
+  }
+  setzeWerkzeug(null);
+  waehle(neu.length ? neu[neu.length - 1].id : null);
+  nachAenderung();
+  const hinweise = [];
+  if (o.teile.length) hinweise.push("Teile/Modifier des Objekts wurden beim Schneiden entfernt");
+  if (!a.dicht) hinweise.push("das Modell war an der Schnittstelle nicht geschlossen, manche Schnittflächen fehlen");
+  status(hinweise.length ? `Geschnitten – ${hinweise.join("; ")}.` : "", hinweise.length ? "fehler" : "info");
+}
+$("cGo").addEventListener("click", schneide);
 
 // ------------------------------------------------------------------ Projekt speichern / öffnen
 
@@ -1450,7 +1542,20 @@ async function start(): Promise<void> {
   if (startDateien.length && (await invoke<boolean>("test_autoslice"))) await slicen();
   const testFenster = await invoke<string | null>("test_fenster");
   if (testFenster === "drucker") druckerWahl.oeffne();
-  else if (testFenster?.startsWith("teile")) {
+  else if (testFenster?.startsWith("schneiden")) {
+    setTimeout(async () => {
+      const o = objekte[0];
+      if (!o) return;
+      waehle(o.id);
+      if (testFenster === "schneiden") dreheUm("x", 30);
+      setzeWerkzeug("schneiden");
+      setzeSchnittZ(12);
+      if (testFenster === "schneiden-ausfuehren") {
+        await schneide();
+        await slicen();
+      }
+    }, 1500);
+  } else if (testFenster?.startsWith("teile")) {
     // Testschalter: Modifier (100 % Füllung) und negativer Zylinder am ersten Objekt.
     setTimeout(async () => {
       const o = objekte[0];
