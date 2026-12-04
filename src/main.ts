@@ -41,6 +41,9 @@ interface PlattenObjekt extends ModellInfo {
   bereiche: Bereich[];
   /** Variable Schichthöhe: Paare (z, Höhe) wie in Orca, oder null. */
   schichtprofil: number[] | null;
+  /** Gemalte Stützen und Naht je Dreieck des Hauptnetzes (0 / 1 erzwingen / 2 blockieren). */
+  stuetzen: Uint8Array | null;
+  naht: Uint8Array | null;
 }
 
 interface Bereich {
@@ -474,6 +477,13 @@ function zeigeModelle(): void {
       }));
       box.append(bk);
     }
+    for (const [art, name] of [["stuetzen", "Gemalte Stützen"], ["naht", "Gemalte Naht"]] as const) {
+      if (!o[art]?.some((v) => v)) continue;
+      box.append(kachel(`<i class="tfarbe" style="background:#2f8be8"></i><b>${name}</b>`, false, () => {
+        waehle(o.id);
+        setzeWerkzeug(art);
+      }, "teil"));
+    }
     if (o.schichtprofil) {
       box.append(kachel(`<i class="tfarbe" style="background:#9a5cc4"></i><b>Variable Schichthöhe</b>`, false, () => {
         waehle(o.id);
@@ -726,6 +736,8 @@ async function setzeAufPlatte(info: ModellInfo, vorlage?: PlattenObjekt): Promis
     teile,
     bereiche: vorlage ? structuredClone(vorlage.bereiche).map((b) => ({ ...b, uid: naechsteTeilNr++ })) : [],
     schichtprofil: vorlage?.schichtprofil ? [...vorlage.schichtprofil] : null,
+    stuetzen: vorlage?.stuetzen ? vorlage.stuetzen.slice() : null,
+    naht: vorlage?.naht ? vorlage.naht.slice() : null,
   };
   objekte.push(obj);
   viewer.fuegeModellHinzu(info.id, daten, lage);
@@ -865,7 +877,8 @@ function zeigeAuswahl(): void {
   zeigeSchnittPanel();
   zeigeBereichPanel();
   zeigeSchichtPanel();
-  $("epop").hidden = !o || modus !== "vorbereiten" || werkzeug === "schneiden" || werkzeug === "schichthoehe" || auswahlBereich !== null;
+  zeigeMalPanel();
+  $("epop").hidden = !o || modus !== "vorbereiten" || werkzeug === "schneiden" || werkzeug === "schichthoehe" || werkzeug === "stuetzen" || werkzeug === "naht" || auswahlBereich !== null;
   for (const b of ["bRotL", "bRotR", "bDup", "bDel"]) $<HTMLButtonElement>(b).disabled = !o;
   $<HTMLButtonElement>("bArr").disabled = !objekte.length;
   $<HTMLButtonElement>("bUndo").disabled = !rueck.length;
@@ -1023,7 +1036,8 @@ function setzeWerkzeug(w: Werkzeug): void {
   for (const [id, x] of [["bMov", "verschieben"], ["bRot", "drehen"], ["bSkal", "skalieren"], ["bFl", "flaeche"], ["bCut", "schneiden"], ["bVar", "schichthoehe"]] as const) {
     $(id).setAttribute("aria-pressed", String(werkzeug === x));
   }
-  if ((werkzeug === "schneiden" || werkzeug === "schichthoehe") && (auswahlTeil !== null || auswahlBereich !== null)) waehle(auswahl);
+  $("bMal").setAttribute("aria-pressed", String(werkzeug === "stuetzen" || werkzeug === "naht"));
+  if (werkzeug && werkzeug !== "verschieben" && werkzeug !== "drehen" && werkzeug !== "skalieren" && (auswahlTeil !== null || auswahlBereich !== null)) waehle(auswahl);
   zeigeAuswahl();
   if (werkzeug === "flaeche") status("Auf Fläche legen: die Fläche anklicken, die unten liegen soll.", "info");
   else if ($("status").textContent?.startsWith("Auf Fläche")) status("", "info");
@@ -1102,6 +1116,7 @@ $("bSkal").addEventListener("click", () => setzeWerkzeug("skalieren"));
 $("bFl").addEventListener("click", () => setzeWerkzeug("flaeche"));
 $("bCut").addEventListener("click", () => setzeWerkzeug("schneiden"));
 $("bVar").addEventListener("click", () => setzeWerkzeug("schichthoehe"));
+$("bMal").addEventListener("click", () => setzeWerkzeug(werkzeug === "naht" ? "naht" : "stuetzen"));
 $("bRotL").addEventListener("click", () => dreheUm("z", 90));
 $("bRotR").addEventListener("click", () => dreheUm("z", -90));
 $("bDup").addEventListener("click", kopiereAuswahl);
@@ -1128,6 +1143,8 @@ window.addEventListener("keydown", (e) => {
   else if (k === "s") setzeWerkzeug("skalieren");
   else if (k === "f") setzeWerkzeug("flaeche");
   else if (k === "c") setzeWerkzeug("schneiden");
+  else if (k === "l") setzeWerkzeug("stuetzen");
+  else if (k === "p") setzeWerkzeug("naht");
   else if (k === "a") {
     if (!beschaeftigt) anordnen();
   } else return;
@@ -1427,6 +1444,124 @@ $("vReset").addEventListener("click", () => {
   nachAenderung();
 });
 
+// ------------------------------------------------------------------ Stützen und Naht malen
+
+function alsListe(d: Uint8Array | null): [number, number][] {
+  const r: [number, number][] = [];
+  if (d) for (let i = 0; i < d.length; i++) if (d[i]) r.push([i, d[i]]);
+  return r;
+}
+
+function ausListe(l: [number, number][] | undefined, n: number | undefined): Uint8Array | null {
+  if (!l?.length || !n) return null;
+  const d = new Uint8Array(n);
+  for (const [i, z] of l) if (i < n) d[i] = z;
+  return d;
+}
+
+let malZustand = 1;
+let malAnzeige: { id: number; art: string; daten: Uint8Array } | null = null;
+
+function zeigeMalPanel(): void {
+  const o = objekte.find((x) => x.id === auswahl);
+  const art = werkzeug === "stuetzen" || werkzeug === "naht" ? werkzeug : null;
+  const an = !!art && !!o && modus === "vorbereiten";
+  $("mpop").hidden = !an;
+  if (!an || !o || !art) {
+    if (malAnzeige) viewer.zeigeBemalung(null, null);
+    malAnzeige = null;
+    return;
+  }
+  if (!o[art] || o[art]!.length !== o.dreiecke) o[art] = new Uint8Array(o.dreiecke);
+  const daten = o[art]!;
+  if (!malAnzeige || malAnzeige.id !== o.id || malAnzeige.art !== art || malAnzeige.daten !== daten) {
+    viewer.zeigeBemalung(o.id, daten);
+    malAnzeige = { id: o.id, art, daten };
+  }
+  $("mName").textContent = `${art === "stuetzen" ? "Stützen" : "Naht"} malen · ${o.name}`;
+  for (const b of document.querySelectorAll<HTMLElement>("[data-ma]")) b.setAttribute("aria-checked", String(b.dataset.ma === art));
+  for (const b of document.querySelectorAll<HTMLElement>("[data-mz]")) b.setAttribute("aria-checked", String(Number(b.dataset.mz) === malZustand));
+  $("mRt").textContent = `${zahl(viewer.pinsel.radius, 1)} mm`;
+  $("mUeber").hidden = art !== "stuetzen";
+  // Gemalte Stützen wirken in Orca nur mit eingeschalteten Stützen.
+  const wert = (k: string) => alsText(k in o.einstellungen ? o.einstellungen[k] : stand?.wert(k));
+  const hinweis = $("mHinweis");
+  if (art === "stuetzen" && wert("enable_support") !== "1" && daten.some((v) => v === 1)) {
+    hinweis.innerHTML = `Stützen sind aus – erzwungene Stützen wirken erst mit eingeschalteten Stützen. <button type="button" id="mAn">Für dieses Objekt einschalten (nur gemalte)</button>`;
+    $("mAn").addEventListener("click", () => {
+      merke();
+      o.einstellungen.enable_support = "1";
+      const typ = wert("support_type");
+      o.einstellungen.support_type = typ.startsWith("tree") ? "tree(manual)" : "normal(manual)";
+      nachAenderung();
+    });
+  } else hinweis.textContent = "";
+  const n = daten.reduce((a, v) => a + (v ? 1 : 0), 0);
+  if (!hinweis.textContent) hinweis.textContent = n ? `${n} von ${o.dreiecke} Dreiecken bemalt.` : "";
+}
+
+viewer.onMalStart = () => merke();
+viewer.onMalEnde = () => nachAenderung();
+
+for (const b of document.querySelectorAll<HTMLElement>("[data-ma]")) b.addEventListener("click", () => setzeWerkzeug(b.dataset.ma as Werkzeug));
+for (const b of document.querySelectorAll<HTMLElement>("[data-mz]")) {
+  b.addEventListener("click", () => {
+    malZustand = Number(b.dataset.mz);
+    viewer.pinsel.zustand = malZustand;
+    zeigeMalPanel();
+  });
+}
+$("mR").addEventListener("input", (e) => {
+  viewer.pinsel.radius = Number((e.target as HTMLInputElement).value);
+  zeigeMalPanel();
+});
+$("mUeber").addEventListener("click", () => {
+  const o = objekte.find((x) => x.id === auswahl);
+  if (!o) return;
+  merke();
+  const grad = parseFloat(alsText(o.einstellungen.support_threshold_angle ?? stand?.wert("support_threshold_angle"))) || 30;
+  const n = viewer.markiereUeberhaenge(grad);
+  status(`${n} Dreiecke als Überhang markiert (flacher als ${grad}° zur Waagrechten).`, "info");
+  nachAenderung();
+});
+$("mLeer").addEventListener("click", () => {
+  const o = objekte.find((x) => x.id === auswahl);
+  const art = werkzeug === "stuetzen" || werkzeug === "naht" ? werkzeug : null;
+  if (!o || !art || !o[art]) return;
+  merke();
+  o[art] = new Uint8Array(o.dreiecke);
+  nachAenderung();
+});
+$("mFein").addEventListener("click", async () => {
+  const o = objekte.find((x) => x.id === auswahl);
+  if (!o || beschaeftigt) return;
+  // Kantenlänge: etwa der halbe Pinsel, mindestens 0,5 mm.
+  const kante = Math.max(0.5, viewer.pinsel.radius / 2);
+  status("Netz wird unterteilt …", "info");
+  try {
+    const r = await invoke<{ info: ModellInfo; herkunft: number[] }>("unterteilen", { id: o.id, maxKante: kante });
+    const umrechnen = (d: Uint8Array | null) => {
+      if (!d) return null;
+      const n = new Uint8Array(r.herkunft.length);
+      for (let i = 0; i < n.length; i++) n[i] = d[r.herkunft[i]] ?? 0;
+      return n;
+    };
+    o.stuetzen = umrechnen(o.stuetzen);
+    o.naht = umrechnen(o.naht);
+    o.dreiecke = r.info.dreiecke;
+    geometrien.delete(o.id);
+    viewer.ersetzeGeometrie(o.id, await geometrie(o.id));
+    malAnzeige = null;
+    // Ältere Schritte passen nicht mehr zum feineren Netz.
+    rueck.length = 0;
+    vor.length = 0;
+    nachAenderung();
+    status(`Netz unterteilt: ${r.info.dreiecke.toLocaleString("de-DE")} Dreiecke (Kanten höchstens ${zahl(kante, 1)} mm).`, "info");
+  } catch (e) {
+    status(`Unterteilen fehlgeschlagen: ${e}`);
+  }
+});
+
 // ------------------------------------------------------------------ Schneiden
 
 let schnittZ = 0;
@@ -1488,7 +1623,7 @@ async function schneide(): Promise<void> {
     if (t.oben ? !behalten.oben : !behalten.unten) continue;
     const lage = neueLage(t.x, t.y);
     if ($<HTMLInputElement>(t.oben ? "cDrehO" : "cDrehU").checked) lage.q = [1, 0, 0, 0]; // 180° um X
-    const obj: PlattenObjekt = { ...t.info, lage, einstellungen: structuredClone(o.einstellungen), teile: [], bereiche: [], schichtprofil: null };
+    const obj: PlattenObjekt = { ...t.info, lage, einstellungen: structuredClone(o.einstellungen), teile: [], bereiche: [], schichtprofil: null, stuetzen: null, naht: null };
     objekte.push(obj);
     viewer.fuegeModellHinzu(obj.id, await geometrie(obj.id), lage);
     obj.lage = viewer.lage(obj.id) ?? lage;
@@ -1530,6 +1665,9 @@ interface ProjektDaten {
     teile: { name: string; id?: number; groesse?: [number, number, number]; typ: TeilTyp; lage: TeilLage; einstellungen: Record<string, unknown> }[];
     bereiche?: { von: number; bis: number; einstellungen: Record<string, unknown> }[];
     schichtprofil?: number[] | null;
+    stuetzen?: [number, number][];
+    naht?: [number, number][];
+    dreiecke?: number;
   }[];
 }
 
@@ -1548,6 +1686,8 @@ function projektDaten(): ProjektDaten {
       teile: o.teile.map((t) => ({ name: t.name, typ: t.typ, lage: t.lage, einstellungen: t.einstellungen })),
       bereiche: o.bereiche.map((b) => ({ von: b.von, bis: b.bis, einstellungen: b.einstellungen })),
       schichtprofil: o.schichtprofil,
+      stuetzen: alsListe(o.stuetzen),
+      naht: alsListe(o.naht),
     })),
   };
 }
@@ -1562,6 +1702,8 @@ function plattenDaten() {
     teile: o.teile.map((t) => ({ id: t.id, typ: t.typ, matrix: viewer.teilMatrix3mf(t.uid), einstellungen: text(t.einstellungen) })),
     bereiche: o.bereiche.map((b) => ({ von: b.von, bis: b.bis, einstellungen: text(b.einstellungen) })),
     schichtprofil: o.schichtprofil,
+    stuetzen: alsListe(o.stuetzen),
+    naht: alsListe(o.naht),
   }));
 }
 
@@ -1624,7 +1766,7 @@ async function oeffneProjekt(pfad: string, ersetzen: boolean): Promise<boolean> 
       id: od.id,
       name: od.name,
       groesse: od.groesse ?? [0, 0, 0],
-      dreiecke: 0,
+      dreiecke: od.dreiecke ?? 0,
       lage: od.lage,
       einstellungen: od.einstellungen ?? {},
       teile: (od.teile ?? []).filter((t) => t.id !== undefined).map((t) => ({
@@ -1638,6 +1780,8 @@ async function oeffneProjekt(pfad: string, ersetzen: boolean): Promise<boolean> 
       })),
       bereiche: (od.bereiche ?? []).map((b) => ({ uid: naechsteTeilNr++, von: b.von, bis: b.bis, einstellungen: b.einstellungen ?? {} })),
       schichtprofil: od.schichtprofil ?? null,
+      stuetzen: ausListe(od.stuetzen, od.dreiecke),
+      naht: ausListe(od.naht, od.dreiecke),
     };
     objekte.push(obj);
     viewer.fuegeModellHinzu(obj.id, await geometrie(obj.id), obj.lage);
@@ -1903,7 +2047,19 @@ async function start(): Promise<void> {
   if (startDateien.length && (await invoke<boolean>("test_autoslice"))) await slicen();
   const testFenster = await invoke<string | null>("test_fenster");
   if (testFenster === "drucker") druckerWahl.oeffne();
-  else if (testFenster?.startsWith("hoehe")) {
+  else if (testFenster?.startsWith("malen")) {
+    setTimeout(async () => {
+      const o = objekte[0];
+      if (!o) return;
+      waehle(o.id);
+      setzeWerkzeug("stuetzen");
+      $<HTMLButtonElement>("mUeber").click();
+      if (testFenster === "malen-slicen") {
+        $<HTMLButtonElement>("mAn")?.click();
+        await slicen();
+      }
+    }, 1500);
+  } else if (testFenster?.startsWith("hoehe")) {
     setTimeout(async () => {
       const o = objekte[0];
       if (!o) return;

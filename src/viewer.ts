@@ -36,7 +36,10 @@ export const TEIL_FARBEN: Record<TeilTyp, string> = {
   support_enforcer: "#2f8be8",
 };
 
-export type Werkzeug = "verschieben" | "drehen" | "skalieren" | "flaeche" | "schneiden" | "schichthoehe" | null;
+export type Werkzeug = "verschieben" | "drehen" | "skalieren" | "flaeche" | "schneiden" | "schichthoehe" | "stuetzen" | "naht" | null;
+
+/** Farben der Bemalung: [nichts, erzwingen, blockieren] (wie in Orca: blau/rot). */
+const MAL_FARBEN = [new THREE.Color("#b4b9c1"), new THREE.Color("#2f8be8"), new THREE.Color("#e8512f")];
 
 /** Farben je Linientyp (Index wie TYPE_NAMES im Rust-Teil). */
 export const TYP_FARBEN = [
@@ -99,6 +102,15 @@ export class Viewer {
   private ausgewaehltTeil: number | null = null;
   private schnittEbene: THREE.Mesh;
   private bereichKasten: THREE.Mesh;
+  /** Bemalung des ausgewählten Objekts beim Malen (0/1/2 je Dreieck), wird direkt verändert. */
+  private malDaten: Uint8Array | null = null;
+  private malId: number | null = null;
+  private schwerpunkte = new Map<number, Float32Array>();
+  private malt = false;
+  /** Pinsel: Radius in mm und Zustand beim Malen (1 erzwingen, 2 blockieren, 0 radieren). */
+  pinsel = { radius: 3, zustand: 1 };
+  onMalStart: () => void = () => {};
+  onMalEnde: () => void = () => {};
 
   /** Wird bei Auswahl (oder Abwahl mit null) aufgerufen; `teil` = angeklicktes Teil. */
   onAuswahl: (id: number | null, teil: number | null) => void = () => {};
@@ -188,6 +200,9 @@ export class Viewer {
     canvas.addEventListener("pointermove", (e) => this.bewegen(e));
     canvas.addEventListener("pointerup", (e) => this.loslassen(e));
     canvas.addEventListener("pointercancel", (e) => this.loslassen(e));
+    canvas.addEventListener("contextmenu", (e) => {
+      if (this.werkzeug === "stuetzen" || this.werkzeug === "naht") e.preventDefault();
+    });
 
     this.setzeBett(235, 235, 250);
     this.ansichtZuruecksetzen();
@@ -464,6 +479,135 @@ export class Viewer {
 
   // ------------------------------------------------------------ Werkzeuge
 
+  // ------------------------------------------------------------ Malen
+
+  /** Zeigt die Bemalung `daten` auf dem Objekt `id` und erlaubt das Malen darauf (null = aus). */
+  zeigeBemalung(id: number | null, daten: Uint8Array | null): void {
+    if (this.malId !== null && this.malId !== id) {
+      const alt = this.modelle.get(this.malId);
+      if (alt) {
+        alt.mesh.geometry.deleteAttribute("color");
+        (alt.mesh.material as THREE.MeshStandardMaterial).vertexColors = false;
+        (alt.mesh.material as THREE.MeshStandardMaterial).needsUpdate = true;
+        this.faerbe(this.malId);
+      }
+    }
+    this.malId = id;
+    this.malDaten = daten;
+    const o = id === null ? undefined : this.modelle.get(id);
+    if (!o || !daten) {
+      this.malId = null;
+      this.render();
+      return;
+    }
+    const g = o.mesh.geometry;
+    const n = g.getAttribute("position").count;
+    const farben = new Float32Array(n * 3);
+    g.setAttribute("color", new THREE.BufferAttribute(farben, 3));
+    const mat = o.mesh.material as THREE.MeshStandardMaterial;
+    mat.vertexColors = true;
+    mat.needsUpdate = true;
+    this.faerbe(id!);
+    this.aktualisiereMalFarben(0, n / 3);
+  }
+
+  private aktualisiereMalFarben(von: number, bis: number): void {
+    const o = this.malId === null ? undefined : this.modelle.get(this.malId);
+    if (!o || !this.malDaten) return;
+    const attr = o.mesh.geometry.getAttribute("color") as THREE.BufferAttribute;
+    const a = attr.array as Float32Array;
+    for (let t = von; t < bis; t++) {
+      const c = MAL_FARBEN[this.malDaten[t]] ?? MAL_FARBEN[0];
+      for (let k = 0; k < 3; k++) a.set([c.r, c.g, c.b], (t * 3 + k) * 3);
+    }
+    attr.needsUpdate = true;
+    this.render();
+  }
+
+  private schwerpunkteVon(id: number, g: THREE.BufferGeometry): Float32Array {
+    let s = this.schwerpunkte.get(id);
+    const pos = g.getAttribute("position");
+    if (!s || s.length !== pos.count) {
+      s = new Float32Array(pos.count);
+      const p = pos.array as Float32Array;
+      for (let t = 0; t < pos.count / 3; t++) {
+        for (let k = 0; k < 3; k++) s[t * 3 + k] = (p[t * 9 + k] + p[t * 9 + 3 + k] + p[t * 9 + 6 + k]) / 3;
+      }
+      this.schwerpunkte.set(id, s);
+    }
+    return s;
+  }
+
+  /** Ein Pinselstrich an der Mausposition. Gibt false zurück, wenn das Objekt nicht getroffen wurde. */
+  private male(e: PointerEvent): boolean {
+    const o = this.malId === null ? undefined : this.modelle.get(this.malId);
+    if (!o || !this.malDaten) return false;
+    this.strahl(e);
+    const hit = this.raycaster.intersectObject(o.mesh, false)[0];
+    if (!hit) return false;
+    const zustand = e.shiftKey ? 0 : e.button === 2 || (e.buttons & 2) ? 2 : this.pinsel.zustand;
+    const lokal = o.mesh.worldToLocal(hit.point.clone());
+    const sk = (Math.abs(o.mesh.scale.x) + Math.abs(o.mesh.scale.y) + Math.abs(o.mesh.scale.z)) / 3 || 1;
+    const r2 = (this.pinsel.radius / sk) ** 2;
+    const s = this.schwerpunkteVon(this.malId!, o.mesh.geometry);
+    let von = Infinity, bis = -1;
+    const n = s.length / 3;
+    for (let t = 0; t < n; t++) {
+      const dx = s[t * 3] - lokal.x, dy = s[t * 3 + 1] - lokal.y, dz = s[t * 3 + 2] - lokal.z;
+      if (dx * dx + dy * dy + dz * dz <= r2 || t === hit.faceIndex) {
+        if (this.malDaten[t] !== zustand) {
+          this.malDaten[t] = zustand;
+          von = Math.min(von, t);
+          bis = Math.max(bis, t);
+        }
+      }
+    }
+    if (bis >= 0) this.aktualisiereMalFarben(von, bis + 1);
+    return true;
+  }
+
+  /** Markiert Überhänge (Neigung zur Waagrechten unter `grad`) als „erzwingen“. Gibt die Anzahl zurück. */
+  markiereUeberhaenge(grad: number): number {
+    const o = this.malId === null ? undefined : this.modelle.get(this.malId);
+    if (!o || !this.malDaten) return 0;
+    o.mesh.updateMatrixWorld(true);
+    const pos = o.mesh.geometry.getAttribute("position");
+    const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), n = new THREE.Vector3();
+    const grenze = Math.cos(THREE.MathUtils.degToRad(grad));
+    const boden = this.koerperBox(o).min.z + 0.2;
+    let anzahl = 0;
+    for (let t = 0; t < pos.count / 3; t++) {
+      a.fromBufferAttribute(pos, t * 3).applyMatrix4(o.mesh.matrixWorld);
+      b.fromBufferAttribute(pos, t * 3 + 1).applyMatrix4(o.mesh.matrixWorld);
+      c.fromBufferAttribute(pos, t * 3 + 2).applyMatrix4(o.mesh.matrixWorld);
+      n.subVectors(b, a).cross(c.clone().sub(a));
+      if (n.lengthSq() < 1e-12) continue;
+      n.normalize();
+      // Nach unten zeigend und flacher als die Grenze; nicht auf dem Bett.
+      if (-n.z >= grenze && Math.min(a.z, b.z, c.z) > boden && this.malDaten[t] !== 2) {
+        if (this.malDaten[t] !== 1) anzahl++;
+        this.malDaten[t] = 1;
+      }
+    }
+    this.aktualisiereMalFarben(0, pos.count / 3);
+    return anzahl;
+  }
+
+  /** Ersetzt die Geometrie eines Modells (z. B. nach dem Unterteilen); Lage und Teile bleiben. */
+  ersetzeGeometrie(id: number, positionen: Float32Array): void {
+    const o = this.modelle.get(id);
+    if (!o) return;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(positionen, 3));
+    g.translate(0, 0, -o.hz);
+    g.computeVertexNormals();
+    g.computeBoundingBox();
+    o.mesh.geometry.dispose();
+    o.mesh.geometry = g;
+    this.schwerpunkte.delete(id);
+    this.render();
+  }
+
   /** Zeigt einen Höhenbereich (von–bis über dem Bett) um das Modell `id` (null = ausblenden). */
   zeigeBereich(id: number | null, von = 0, bis = 0): void {
     const u = id === null ? null : this.umriss(id);
@@ -498,7 +642,7 @@ export class Viewer {
     this.werkzeug = w;
     this.flaechenMarke.visible = false;
     this.aktualisiereGizmo();
-    this.canvas.style.cursor = w === "flaeche" || w === "schneiden" ? "crosshair" : "grab";
+    this.canvas.style.cursor = w === "flaeche" || w === "schneiden" || w === "stuetzen" || w === "naht" ? "crosshair" : "grab";
     if (w !== "schneiden") this.schnittEbene.visible = false;
     this.render();
   }
@@ -595,6 +739,10 @@ export class Viewer {
     else if (id === this.ausgewaehlt) mat.color.set(new THREE.Color(grau).lerp(new THREE.Color("#69e84a"), 0.35));
     else mat.color.set(grau);
     mat.emissive.set(gewaehlt ? "#1d4a12" : "#000000");
+    if (id === this.malId) {
+      mat.color.set("#ffffff");
+      mat.emissive.set("#000000");
+    }
     // Ist ein Teil ausgewählt, wird das Objekt durchsichtig, damit innenliegende Teile zu sehen sind (wie in Orca).
     const durchsichtig = id === this.ausgewaehlt && this.ausgewaehltTeil !== null;
     mat.transparent = durchsichtig;
@@ -644,6 +792,19 @@ export class Viewer {
     if (this.modus !== "vorbereiten" || e.button !== 0) return;
     // Ein Griff wurde getroffen: Das übernimmt TransformControls.
     if (this.gizmo.object && this.gizmo.axis !== null) return;
+    if ((this.werkzeug === "stuetzen" || this.werkzeug === "naht") && (e.button === 0 || e.button === 2)) {
+      this.strahl(e);
+      const mo = this.malId === null ? undefined : this.modelle.get(this.malId);
+      if (mo && this.raycaster.intersectObject(mo.mesh, false).length) {
+        this.onMalStart();
+        this.male(e);
+        this.malt = true;
+        this.controls.enabled = false;
+        this.canvas.setPointerCapture(e.pointerId);
+        this.druckPunkt = null;
+        return;
+      }
+    }
     if (this.werkzeug === "schneiden") {
       this.strahl(e);
       const o = this.ausgewaehlt === null ? undefined : this.modelle.get(this.ausgewaehlt);
@@ -684,6 +845,10 @@ export class Viewer {
   }
 
   private bewegen(e: PointerEvent): void {
+    if (this.malt) {
+      this.male(e);
+      return;
+    }
     if (!this.ziehen) {
       if (this.modus !== "vorbereiten" || e.buttons) return;
       if (this.werkzeug === "flaeche") return this.zeigeFlaeche(this.trefferFlaeche(e));
@@ -706,6 +871,13 @@ export class Viewer {
   }
 
   private loslassen(e: PointerEvent): void {
+    if (this.malt) {
+      this.malt = false;
+      this.controls.enabled = true;
+      this.onMalEnde();
+      this.druckPunkt = null;
+      return;
+    }
     const kurz = this.druckPunkt && Math.hypot(e.clientX - this.druckPunkt.x, e.clientY - this.druckPunkt.y) < 4;
     if (this.ziehen) {
       const z = this.ziehen;

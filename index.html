@@ -121,6 +121,16 @@
           <div class="vbtn"><button type="button" class="sbtn" id="vAdapt">Adaptiv</button><button type="button" class="sbtn" id="vGlatt">Glätten</button></div>
           <p class="chint">In die Kurve ziehen: nach links feiner, nach rechts gröber. Umschalt = breiterer Pinsel.</p>
         </div>
+        <div class="epop" id="mpop" hidden role="group" aria-label="Malen">
+          <div class="eh"><b id="mName">Malen</b></div>
+          <div class="seg3" role="radiogroup" aria-label="Was malen"><button type="button" data-ma="stuetzen">Stützen</button><button type="button" data-ma="naht">Naht</button></div>
+          <div class="seg3" role="radiogroup" aria-label="Pinsel"><button type="button" data-mz="1"><i class="tfarbe" style="background:#2f8be8"></i>Erzwingen</button><button type="button" data-mz="2"><i class="tfarbe" style="background:#e8512f"></i>Blockieren</button><button type="button" data-mz="0">Radieren</button></div>
+          <div class="vq"><span>Pinsel</span><input type="range" id="mR" min="0.5" max="20" step="0.5" value="3"><em id="mRt"></em></div>
+          <p class="chint" id="mHinweis"></p>
+          <div class="vbtn"><button type="button" class="sbtn" id="mUeber">Überhänge markieren</button><button type="button" class="sbtn" id="mFein">Feiner unterteilen</button></div>
+          <button type="button" class="sbtn" id="mLeer">Alles löschen</button>
+          <p class="chint">Ziehen = malen, rechte Maustaste = blockieren, Umschalt = radieren. Neben dem Modell ziehen dreht die Ansicht.</p>
+        </div>
         <div class="etb" id="etb" role="toolbar" aria-label="Platte bearbeiten">
           <button id="bAdd" title="Modell hinzufügen"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4v12M4 10h12"/></svg></button>
           <i></i>
@@ -129,6 +139,7 @@
           <button id="bSkal" aria-pressed="false" title="Skalieren (S)"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="9" width="8" height="8" rx="1"/><path d="M9 3h8v8M17 3l-6.5 6.5"/></svg></button>
           <button id="bCut" aria-pressed="false" title="Schneiden (C)"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="15" r="2.2"/><circle cx="14.5" cy="15" r="2.2"/><path d="M7 13.3 15 3M13 13.3 5 3"/></svg></button>
           <button id="bVar" aria-pressed="false" title="Variable Schichthöhe"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h12M4 7h12M4 9.5h12M4 11.5h12M4 13.3h12M4 15h12M4 16.5h12"/></svg></button>
+          <button id="bMal" aria-pressed="false" title="Stützen malen (L), Naht malen (P)"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 3.5l3 3-7.5 7.5-3-3z"/><path d="M6 11l-2.5 2.5c-1 1-.5 3 1 3.5 1.5.5 3-.5 3.5-1.5L10 13"/></svg></button>
           <button id="bFl" aria-pressed="false" title="Auf Fläche legen (F)"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 15.5h14"/><path d="M6 12.5l4-7 4 7z"/><path d="M10 1.8v1.6"/></svg></button>
           <i></i>
           <button id="bRotL" title="Um 90° nach links drehen"><svg viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10a6 6 0 1 0 1.8-4.3"/><path d="M5 2.5V6h3.5"/></svg></button>

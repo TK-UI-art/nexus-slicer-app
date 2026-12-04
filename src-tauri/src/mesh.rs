@@ -389,6 +389,70 @@ pub fn read_project(bytes: &[u8]) -> Result<Option<(String, HashMap<String, Mesh
     Ok(Some((json, netze)))
 }
 
+// ---------------------------------------------------------------- Unterteilen
+
+/// Teilt Kanten länger als `max_kante` (mm), bis keine mehr übrig ist oder `max_dreiecke` erreicht wäre.
+/// Kanten werden für beide angrenzenden Dreiecke an derselben Stelle geteilt: Das Netz bleibt rissfrei.
+/// Gibt das neue Netz und für jedes neue Dreieck die Nummer des ursprünglichen zurück.
+pub fn unterteile(mesh: &Mesh, max_kante: f32, max_dreiecke: usize) -> (Mesh, Vec<u32>) {
+    let mut m = mesh.clone();
+    let mut herkunft: Vec<u32> = (0..m.triangles.len() as u32).collect();
+    let max2 = max_kante * max_kante;
+    let laenge2 = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>();
+    for _ in 0..16 {
+        let mut mitte: HashMap<(u32, u32), u32> = HashMap::new();
+        let lang = |m: &Mesh, a: u32, b: u32| laenge2(m.vertices[a as usize], m.vertices[b as usize]) > max2;
+        // Zu teilende Kanten sammeln.
+        let mut kanten: Vec<(u32, u32)> = Vec::new();
+        for t in &m.triangles {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                if lang(&m, a, b) {
+                    kanten.push((a.min(b), a.max(b)));
+                }
+            }
+        }
+        if kanten.is_empty() {
+            break;
+        }
+        kanten.sort_unstable();
+        kanten.dedup();
+        // Grobe Schätzung: jede geteilte Kante erzeugt etwa zwei Dreiecke mehr.
+        if m.triangles.len() + 2 * kanten.len() > max_dreiecke {
+            break;
+        }
+        for (a, b) in kanten {
+            let (p, q) = (m.vertices[a as usize], m.vertices[b as usize]);
+            m.vertices.push([(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, (p[2] + q[2]) / 2.0]);
+            mitte.insert((a, b), m.vertices.len() as u32 - 1);
+        }
+        let mp = |a: u32, b: u32| mitte.get(&(a.min(b), a.max(b))).copied();
+        let mut neu = Vec::with_capacity(m.triangles.len() * 2);
+        let mut neu_her = Vec::with_capacity(m.triangles.len() * 2);
+        for (t, &h) in m.triangles.iter().zip(&herkunft) {
+            let [a, b, c] = *t;
+            let (ab, bc, ca) = (mp(a, b), mp(b, c), mp(c, a));
+            let teile: Vec<[u32; 3]> = match (ab, bc, ca) {
+                (None, None, None) => vec![*t],
+                (Some(x), None, None) => vec![[a, x, c], [x, b, c]],
+                (None, Some(x), None) => vec![[a, b, x], [a, x, c]],
+                (None, None, Some(x)) => vec![[a, b, x], [x, b, c]],
+                (Some(x), Some(y), None) => vec![[a, x, c], [x, b, y], [x, y, c]],
+                (None, Some(y), Some(z)) => vec![[a, b, z], [b, y, z], [z, y, c]],
+                (Some(x), None, Some(z)) => vec![[a, x, z], [x, b, c], [x, c, z]],
+                (Some(x), Some(y), Some(z)) => vec![[a, x, z], [x, b, y], [z, y, c], [x, y, z]],
+            };
+            for nt in teile {
+                neu.push(nt);
+                neu_her.push(h);
+            }
+        }
+        m.triangles = neu;
+        herkunft = neu_her;
+    }
+    (m, herkunft)
+}
+
 // ---------------------------------------------------------------- Grundkörper
 
 /// Einfache Körper für Modifier, negative Körper und Stützen-Blocker (wie Orcas „Form hinzufügen“).
@@ -508,6 +572,9 @@ pub struct PlateItem<'a> {
     pub ranges: Vec<(f64, f64, &'a BTreeMap<String, String>)>,
     /// Variable Schichthöhe: Paare (z, Schichthöhe) wie in Orca.
     pub layer_profile: Option<&'a [f64]>,
+    /// Bemalung je Dreieck des Hauptnetzes: 0 = nichts, 1 = erzwingen, 2 = blockieren.
+    pub paint_supports: Option<&'a [u8]>,
+    pub paint_seam: Option<&'a [u8]>,
 }
 
 /// Teil eines Objekts. `matrix` ist die Lage relativ zum Hauptnetz des Objekts (3MF-Komponente).
@@ -546,14 +613,27 @@ pub fn write_plate_3mf_mit(path: &Path, items: &[PlateItem], extra: &dyn Fn(&[Pl
     model.push_str("<model unit=\"millimeter\" xml:lang=\"de-DE\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n");
     model.push_str(" <metadata name=\"Application\">Nexus Slicer</metadata>\n <resources>\n");
     let attr = |v: &str| quick_xml::escape::escape(v).replace('"', "&quot;");
-    let mesh_object = |model: &mut String, id: usize, name: &str, mesh: &Mesh| {
+    let mesh_object = |model: &mut String, id: usize, name: &str, mesh: &Mesh, stuetzen: Option<&[u8]>, naht: Option<&[u8]>| {
         model.push_str(&format!("  <object id=\"{id}\" name=\"{}\" type=\"model\">\n   <mesh>\n    <vertices>\n", attr(name)));
         for v in &mesh.vertices {
             model.push_str(&format!("     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n", v[0], v[1], v[2]));
         }
         model.push_str("    </vertices>\n    <triangles>\n");
-        for t in &mesh.triangles {
-            model.push_str(&format!("     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n", t[0], t[1], t[2]));
+        // Orca-Kodierung eines ungeteilten Dreiecks: Zustand · 4 als Hexziffer (4 = erzwingen, 8 = blockieren).
+        let farbe = |p: Option<&[u8]>, i: usize, name: &str| match p.and_then(|p| p.get(i)).copied().unwrap_or(0) {
+            1 => format!(" {name}=\"4\""),
+            2 => format!(" {name}=\"8\""),
+            _ => String::new(),
+        };
+        for (i, t) in mesh.triangles.iter().enumerate() {
+            model.push_str(&format!(
+                "     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"{}{}/>\n",
+                t[0],
+                t[1],
+                t[2],
+                farbe(stuetzen, i, "paint_supports"),
+                farbe(naht, i, "paint_seam")
+            ));
         }
         model.push_str("    </triangles>\n   </mesh>\n  </object>\n");
     };
@@ -569,10 +649,10 @@ pub fn write_plate_3mf_mit(path: &Path, items: &[PlateItem], extra: &dyn Fn(&[Pl
     for it in items {
         let main = next;
         next += 1;
-        mesh_object(&mut model, main, it.name, it.mesh);
+        mesh_object(&mut model, main, it.name, it.mesh, it.paint_supports, it.paint_seam);
         let mut part_ids = Vec::new();
         for p in &it.parts {
-            mesh_object(&mut model, next, p.name, p.mesh);
+            mesh_object(&mut model, next, p.name, p.mesh, None, None);
             part_ids.push(next);
             next += 1;
         }
@@ -735,8 +815,8 @@ mod tests {
         let leer = BTreeMap::new();
         let eigene = BTreeMap::from([("wall_loops".to_string(), "5".to_string()), ("sparse_infill_pattern".to_string(), "gyroid".to_string())]);
         let items = [
-            PlateItem { name: "Würfel <1>", mesh: &cube, placement: Placement::new(50.0, 60.0, 0.0, 1.0), settings: &leer, parts: vec![], ranges: vec![], layer_profile: None },
-            PlateItem { name: "Würfel 2", mesh: &cube, placement: Placement::new(150.0, 150.0, 45.0, 0.5), settings: &eigene, parts: vec![], ranges: vec![], layer_profile: None },
+            PlateItem { name: "Würfel <1>", mesh: &cube, placement: Placement::new(50.0, 60.0, 0.0, 1.0), settings: &leer, parts: vec![], ranges: vec![], layer_profile: None, paint_supports: None, paint_seam: None },
+            PlateItem { name: "Würfel 2", mesh: &cube, placement: Placement::new(150.0, 150.0, 45.0, 0.5), settings: &eigene, parts: vec![], ranges: vec![], layer_profile: None, paint_supports: None, paint_seam: None },
         ];
         write_plate_3mf(&path, &items).unwrap();
         let back = parse_3mf(&fs::read(&path).unwrap()).unwrap();
@@ -796,6 +876,8 @@ mod tests {
             parts: vec![PlatePart { name: "Modifier", mesh: &klotz, subtype: "modifier_part", matrix: verschoben, settings: &dicht }],
             ranges: vec![(5.0, 10.0, &dicht)],
             layer_profile: Some(&[0.0, 0.2, 0.2, 0.2, 10.0, 0.1, 20.0, 0.1]),
+            paint_supports: Some(&[1, 2]),
+            paint_seam: Some(&[0, 0, 1]),
         }];
         write_plate_3mf(&path, &items).unwrap();
         let back = parse_3mf(&fs::read(&path).unwrap()).unwrap();
@@ -812,6 +894,9 @@ mod tests {
         let mut l = String::new();
         zip.by_name("Metadata/layer_heights_profile.txt").unwrap().read_to_string(&mut l).unwrap();
         assert!(l.starts_with("object_id=1|0.000000;0.200000;"), "{l}");
+        let mut m = String::new();
+        zip.by_name("3D/3dmodel.model").unwrap().read_to_string(&mut m).unwrap();
+        assert!(m.contains(r#"paint_supports="4"/>"#) && m.contains(r#"paint_supports="8"/>"#) && m.contains(r#"paint_seam="4"/>"#), "Bemalung fehlt");
         fs::remove_file(&path).unwrap();
     }
 
@@ -823,7 +908,7 @@ mod tests {
         let leer = BTreeMap::new();
         let path = std::env::temp_dir().join(format!("nexus-projekt-{}.3mf", std::process::id()));
         let items = [
-            PlateItem { name: "A", mesh: &cube, placement: Placement::new(50.0, 50.0, 0.0, 1.0), settings: &leer, parts: vec![], ranges: vec![], layer_profile: None },
+            PlateItem { name: "A", mesh: &cube, placement: Placement::new(50.0, 50.0, 0.0, 1.0), settings: &leer, parts: vec![], ranges: vec![], layer_profile: None, paint_supports: None, paint_seam: None },
             PlateItem {
                 name: "B",
                 mesh: &cube,
@@ -832,6 +917,8 @@ mod tests {
                 parts: vec![PlatePart { name: "K", mesh: &kugel, subtype: "negative_part", matrix: Matrix::IDENTITY, settings: &leer }],
                 ranges: vec![],
                 layer_profile: None,
+                paint_supports: None,
+                paint_seam: None,
             },
         ];
         write_plate_3mf_mit(&path, &items, &|ids| {
@@ -848,6 +935,27 @@ mod tests {
         write_plate_3mf(&path, &items[..1]).unwrap();
         assert!(read_project(&fs::read(&path).unwrap()).unwrap().is_none());
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn unterteilen_bleibt_dicht() {
+        let w = grundkoerper("wuerfel", 20.0).unwrap();
+        let (u, her) = unterteile(&w, 3.0, 1_000_000);
+        assert!(u.triangles.len() > 12 * 30, "{}", u.triangles.len());
+        assert_eq!(her.len(), u.triangles.len());
+        assert!(her.iter().all(|&h| h < 12));
+        let mut k = HashMap::new();
+        for t in &u.triangles {
+            for i in 0..3 {
+                *k.entry((t[i], t[(i + 1) % 3])).or_insert(0) += 1;
+            }
+        }
+        assert!(k.iter().all(|(&(a, b), &n)| n == 1 && k.get(&(b, a)) == Some(&1)), "Risse");
+        let l = |a: [f32; 3], b: [f32; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt();
+        assert!(u.triangles.iter().all(|t| (0..3).all(|i| l(u.vertices[t[i] as usize], u.vertices[t[(i + 1) % 3] as usize]) <= 3.0 + 1e-4)));
+        // Grenze wird eingehalten.
+        let (b, _) = unterteile(&w, 0.1, 500);
+        assert!(b.triangles.len() <= 500);
     }
 
     #[test]

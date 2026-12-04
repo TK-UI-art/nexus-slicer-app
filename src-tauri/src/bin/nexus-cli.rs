@@ -28,7 +28,8 @@ Befehle:
                                               vorige Modell einen Grundkörper (wuerfel/zylinder/kugel) als
                                               modifier_part, negative_part, support_blocker … an;
                                               --bereich VON:BIS%SCHLÜSSEL=WERT setzt einen Höhenbereich,
-                                              --adaptiv QUALITÄT variable Schichthöhe (0 fein … 1 schnell)
+                                              --adaptiv QUALITÄT variable Schichthöhe (0 fein … 1 schnell),
+                                              --male stuetzen|naht:erzwingen|blockieren:unten|x+ (Test; x+ = äußerste 20 % in +X)
   aufloesen --profil P.toml [--orca PFAD] [--ausgabe DIR]
                                               Profil von Orca vollständig auflösen lassen (JSON)
   gcode-info DATEI.gcode                      Druckzeit, Filament, Schichten, Umriss der Bahnen
@@ -165,6 +166,8 @@ fn cmd_platte(args: &[String]) -> Result<ExitCode, String> {
     #[allow(clippy::type_complexity)]
     let mut bereiche: Vec<(usize, f64, f64, std::collections::BTreeMap<String, String>)> = Vec::new();
     let mut adaptiv: Vec<(usize, f32)> = Vec::new();
+    // (Objekt, naht?, Zustand, Regel)
+    let mut malen: Vec<(usize, bool, u8, String)> = Vec::new();
     let mut zusatz: Vec<(usize, String, mesh::Mesh, [f32; 3], std::collections::BTreeMap<String, String>)> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -184,6 +187,16 @@ fn cmd_platte(args: &[String]) -> Result<ExitCode, String> {
                     eigene.insert(k.to_string(), w.to_string());
                 }
                 bereiche.push((obj, a.parse().map_err(|_| "--bereich: VON")?, b.parse().map_err(|_| "--bereich: BIS")?, eigene));
+            }
+            "--male" => {
+                // stuetzen|naht:erzwingen|blockieren:unten|x+ – einfache Mal-Regel für Tests.
+                let v = take_value(args, &mut i, "--male")?;
+                let obj = teile.len().checked_sub(1).ok_or("--male erst nach einem Modell angeben")?;
+                let k: Vec<&str> = v.split(':').collect();
+                if k.len() != 3 {
+                    return Err("--male: erwartet ART:MODUS:REGEL".into());
+                }
+                malen.push((obj, k[0] == "naht", if k[1] == "blockieren" { 2 } else { 1 }, k[2].to_string()));
             }
             "--adaptiv" => {
                 // QUALITÄT (0 fein … 1 schnell) – variable Schichthöhe für das zuletzt genannte Modell.
@@ -255,6 +268,36 @@ fn cmd_platte(args: &[String]) -> Result<ExitCode, String> {
             })
         })
         .collect();
+    let bemalung: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> = (0..meshes.len())
+        .map(|i| {
+            let m = &meshes[i].1;
+            let mut st: Option<Vec<u8>> = None;
+            let mut na: Option<Vec<u8>> = None;
+            let max_x = m.vertices.iter().map(|v| v[0]).fold(f32::MIN, f32::max);
+            for (_, naht, zustand, regel) in malen.iter().filter(|x| x.0 == i) {
+                let ziel = if *naht { &mut na } else { &mut st };
+                let v = ziel.get_or_insert_with(|| vec![0; m.triangles.len()]);
+                for (ti, t) in m.triangles.iter().enumerate() {
+                    let (a, b, c) = (m.vertices[t[0] as usize], m.vertices[t[1] as usize], m.vertices[t[2] as usize]);
+                    let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    let n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+                    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-12);
+                    let nz = n[2] / l;
+                    let cx = (a[0] + b[0] + c[0]) / 3.0;
+                    let treffer = match regel.as_str() {
+                        "unten" => nz < -0.5 && (a[2] + b[2] + c[2]) / 3.0 > 0.5,
+                        "x+" => cx > 0.8 * max_x && nz.abs() < 0.5,
+                        _ => false,
+                    };
+                    if treffer {
+                        v[ti] = *zustand;
+                    }
+                }
+            }
+            (st, na)
+        })
+        .collect();
     let items: Vec<mesh::PlateItem> = meshes
         .iter()
         .zip(&teile)
@@ -275,6 +318,8 @@ fn cmd_platte(args: &[String]) -> Result<ExitCode, String> {
                 .collect(),
             ranges: bereiche.iter().filter(|b| b.0 == i).map(|b| (b.1, b.2, &b.3)).collect(),
             layer_profile: profile[i].as_deref(),
+            paint_supports: bemalung[i].0.as_deref(),
+            paint_seam: bemalung[i].1.as_deref(),
         })
         .collect();
     mesh::write_plate_3mf(&platte, &items).map_err(|e| e.to_string())?;

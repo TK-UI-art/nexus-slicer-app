@@ -344,6 +344,27 @@ fn schichthoehe_glaetten(profil: Vec<f64>, parameter: schichthoehe::Parameter, r
     schichthoehe::glaetten(&profil, parameter, radius, min_behalten)
 }
 
+#[derive(Serialize)]
+struct Unterteilt {
+    info: ModellInfo,
+    /// Für jedes neue Dreieck das ursprüngliche (zum Übertragen der Bemalung).
+    herkunft: Vec<u32>,
+}
+
+/// Verfeinert das Netz eines Modells (zum feineren Malen); die Nummer bleibt gleich.
+#[tauri::command]
+async fn unterteilen(id: u32, max_kante: f32, state: State<'_, AppState>) -> Result<Unterteilt, String> {
+    let (name, mesh) = {
+        let modelle = state.modelle.lock().unwrap();
+        let m = modelle.get(&id).ok_or("Modell nicht gefunden")?;
+        (m.name.clone(), m.mesh.clone())
+    };
+    let (neu, herkunft) = tauri::async_runtime::spawn_blocking(move || mesh::unterteile(&mesh, max_kante, 1_500_000)).await.map_err(fehler)?;
+    let info = ModellInfo { id, name: name.clone(), groesse: neu.bounds().map(|b| b.size()).unwrap_or_default(), dreiecke: neu.triangles.len() };
+    state.modelle.lock().unwrap().insert(id, Modell { name, mesh: neu });
+    Ok(Unterteilt { info, herkunft })
+}
+
 /// Erzeugt einen Grundkörper (Würfel, Zylinder, Kugel) als Modell, z. B. für Modifier.
 #[tauri::command]
 fn grundkoerper(art: String, groesse: f32, name: String, state: State<'_, AppState>) -> Result<ModellInfo, String> {
@@ -371,6 +392,24 @@ struct PlattenObjekt {
     bereiche: Vec<HoehenBereich>,
     #[serde(default)]
     schichtprofil: Option<Vec<f64>>,
+    /// Bemalung je Dreieck als Liste (Dreieck, Zustand 1/2).
+    #[serde(default)]
+    stuetzen: Vec<(u32, u8)>,
+    #[serde(default)]
+    naht: Vec<(u32, u8)>,
+}
+
+fn bemalung(liste: &[(u32, u8)], n: usize) -> Option<Vec<u8>> {
+    if liste.is_empty() {
+        return None;
+    }
+    let mut v = vec![0u8; n];
+    for &(i, z) in liste {
+        if let Some(x) = v.get_mut(i as usize) {
+            *x = z;
+        }
+    }
+    Some(v)
 }
 
 /// Höhenbereich eines Objekts (mm über dem Objektboden) mit eigenen Einstellungen.
@@ -408,7 +447,14 @@ fn slice_dir() -> PathBuf {
 fn schreibe_platte(pfad: &Path, objekte: &[PlattenObjekt], state: &AppState, zustand: Option<serde_json::Value>) -> Result<(), String> {
     let modelle = state.modelle.lock().unwrap();
     let mut items = Vec::new();
-    for o in objekte {
+    let bemalt: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> = objekte
+        .iter()
+        .map(|o| {
+            let n = modelle.get(&o.id).map(|m| m.mesh.triangles.len()).unwrap_or(0);
+            (bemalung(&o.stuetzen, n), bemalung(&o.naht, n))
+        })
+        .collect();
+    for (o, (st, na)) in objekte.iter().zip(&bemalt) {
         let m = modelle.get(&o.id).ok_or("Modell nicht gefunden")?;
         let mut parts = Vec::new();
         for t in &o.teile {
@@ -430,6 +476,8 @@ fn schreibe_platte(pfad: &Path, objekte: &[PlattenObjekt], state: &AppState, zus
             parts,
             ranges: o.bereiche.iter().filter(|b| b.bis > b.von).map(|b| (b.von, b.bis, &b.einstellungen)).collect(),
             layer_profile: o.schichtprofil.as_deref(),
+            paint_supports: st.as_deref(),
+            paint_seam: na.as_deref(),
         });
     }
     let extra = |ids: &[mesh::PlateIds]| -> Vec<(String, Vec<u8>)> {
@@ -477,6 +525,7 @@ async fn projekt_oeffnen(pfad: String, state: State<'_, AppState>) -> Result<Opt
         let info = registrieren(&state, name, mesh);
         eintrag["id"] = info.id.into();
         eintrag["groesse"] = serde_json::json!(info.groesse);
+        eintrag["dreiecke"] = info.dreiecke.into();
         Ok(())
     };
     if let Some(objs) = z.get_mut("objekte").and_then(|v| v.as_array_mut()) {
@@ -552,7 +601,7 @@ fn startdateien() -> Vec<String> {
 /// Nur für automatische Tests: nach dem Laden der Startdateien sofort slicen.
 #[tauri::command]
 fn test_autoslice() -> bool {
-    std::env::var_os("NEXUS_TEST_AUTOSLICE").is_some()
+    std::env::var("NEXUS_TEST_AUTOSLICE").is_ok_and(|v| v == "1")
 }
 
 /// Nur für automatische Tests: öffnet beim Start ein Einstellungsfenster („prozess“, „filament“, „maschine“, „drucker“).
@@ -589,6 +638,7 @@ pub fn run() {
             modell_entfernen,
             grundkoerper,
             schneiden,
+            unterteilen,
             schichthoehe_adaptiv,
             schichthoehe_glaetten,
             projekt_speichern,
