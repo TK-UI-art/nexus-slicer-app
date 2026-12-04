@@ -106,6 +106,59 @@ fn comment_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     Some(rest.trim_start().strip_prefix('=')?.trim())
 }
 
+/// Punkte eines Bogens von `a` nach `b` (ohne Startpunkt, mit Endpunkt), höchstens ~0,5 mm bzw. 5° je Stück.
+/// Mitte über I/J (relativ zum Start) oder Radius R. Leer, wenn der Bogen nicht bestimmt ist.
+fn bogen(words: &[&str], im_uhrzeigersinn: bool, a: (f64, f64, f64), b: (f64, f64, f64)) -> Vec<(f64, f64, f64)> {
+    use std::f64::consts::TAU;
+    let (i, j) = (param(words, 'I'), param(words, 'J'));
+    let (cx, cy) = if i.is_some() || j.is_some() {
+        (a.0 + i.unwrap_or(0.0), a.1 + j.unwrap_or(0.0))
+    } else if let Some(r) = param(words, 'R') {
+        // Mitte auf der Mittelsenkrechten; negatives R = Bogen über 180°.
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let d = (dx * dx + dy * dy).sqrt();
+        if d < 1e-9 || r.abs() < d / 2.0 {
+            return Vec::new();
+        }
+        let h = (r * r - d * d / 4.0).sqrt();
+        let s = if im_uhrzeigersinn == (r > 0.0) { -1.0 } else { 1.0 };
+        ((a.0 + b.0) / 2.0 - s * h * dy / d, (a.1 + b.1) / 2.0 + s * h * dx / d)
+    } else {
+        return Vec::new();
+    };
+    let r = ((a.0 - cx).powi(2) + (a.1 - cy).powi(2)).sqrt();
+    if r < 1e-6 {
+        return Vec::new();
+    }
+    let w0 = (a.1 - cy).atan2(a.0 - cx);
+    let w1 = (b.1 - cy).atan2(b.0 - cx);
+    let mut dw = w1 - w0;
+    if im_uhrzeigersinn {
+        while dw >= -1e-9 {
+            dw -= TAU;
+        }
+    } else {
+        while dw <= 1e-9 {
+            dw += TAU;
+        }
+    }
+    // Start = Ende ist ein Vollkreis; sonst nicht mehr als einen Umlauf.
+    if dw.abs() > TAU + 1e-9 {
+        dw -= dw.signum() * TAU;
+    }
+    let n = ((dw.abs() * r / 0.5).ceil()).max((dw.abs() / 5f64.to_radians()).ceil()).clamp(1.0, 720.0) as usize;
+    (1..=n)
+        .map(|k| {
+            let t = k as f64 / n as f64;
+            if k == n {
+                return b;
+            }
+            let w = w0 + dw * t;
+            (cx + r * w.cos(), cy + r * w.sin(), a.2 + (b.2 - a.2) * t)
+        })
+        .collect()
+}
+
 pub fn parse(text: &str) -> Preview {
     let mut p = Preview::default();
     let (mut x, mut y, mut z, mut e) = (0f64, 0f64, 0f64, 0f64);
@@ -177,7 +230,15 @@ pub fn parse(text: &str) -> Preview {
                     Some(v) => v,
                     None => 0.0,
                 };
-                let moved_xy = (nx - x).abs() > 1e-9 || (ny - y).abs() > 1e-9;
+                // Bögen (G2 im, G3 gegen den Uhrzeigersinn) in kurze Geraden zerlegen.
+                let mut punkte: Vec<(f64, f64, f64)> = Vec::new();
+                if cmd == "G2" || cmd == "G3" {
+                    punkte = bogen(&words, cmd == "G2", (x, y, z), (nx, ny, nz));
+                }
+                if punkte.is_empty() {
+                    punkte.push((nx, ny, nz));
+                }
+                let moved_xy = punkte.len() > 1 || (nx - x).abs() > 1e-9 || (ny - y).abs() > 1e-9;
                 if de > 1e-9 && moved_xy {
                     let zf = nz as f32;
                     let new_layer = match layer_z {
@@ -190,19 +251,23 @@ pub fn parse(text: &str) -> Preview {
                         layer_z = Some(zf);
                         pending_layer = false;
                     }
-                    let seg = [x as f32, y as f32, z as f32, nx as f32, ny as f32, nz as f32];
-                    // Umriss nur aus Modellbahnen, ohne Skirt/Brim und Reinigungsturm.
-                    if ty != 12 && ty != 14 {
-                        have_model = true;
-                        for (i, v) in seg.iter().enumerate() {
-                            min[i % 3] = min[i % 3].min(*v);
-                            max[i % 3] = max[i % 3].max(*v);
+                    let (mut ax, mut ay, mut az) = (x, y, z);
+                    for &(bx, by, bz) in &punkte {
+                        let seg = [ax as f32, ay as f32, az as f32, bx as f32, by as f32, bz as f32];
+                        // Umriss nur aus Modellbahnen, ohne Skirt/Brim und Reinigungsturm.
+                        if ty != 12 && ty != 14 {
+                            have_model = true;
+                            for (i, v) in seg.iter().enumerate() {
+                                min[i % 3] = min[i % 3].min(*v);
+                                max[i % 3] = max[i % 3].max(*v);
+                            }
                         }
-                    }
-                    p.segs.push(seg);
-                    p.types.push(ty);
-                    if let Some(l) = p.layers.last_mut() {
-                        l.count += 1;
+                        p.segs.push(seg);
+                        p.types.push(ty);
+                        if let Some(l) = p.layers.last_mut() {
+                            l.count += 1;
+                        }
+                        (ax, ay, az) = (bx, by, bz);
                     }
                 }
                 x = nx;
@@ -248,6 +313,27 @@ impl Preview {
 mod tests {
     use super::*;
 
+    #[test]
+    fn boegen_werden_zerlegt() {
+        // Halbkreis um (10,0) mit r = 10 von (0,0) nach (20,0), gegen den Uhrzeigersinn → über y < 0.
+        let p = parse("G90\nM83\n;LAYER_CHANGE\nG1 X0 Y0 Z0.2\nG3 X20 Y0 I10 J0 E1\n");
+        assert!(p.segs.len() > 20, "{}", p.segs.len());
+        let tief = p.segs.iter().map(|s| s[1]).fold(f32::MAX, f32::min);
+        assert!((tief + 10.0).abs() < 0.05, "{tief}");
+        let ende = p.segs.last().unwrap();
+        assert!((ende[3] - 20.0).abs() < 1e-4 && ende[4].abs() < 1e-4);
+        // Im Uhrzeigersinn: über y > 0.
+        let p = parse("G90\nM83\n;LAYER_CHANGE\nG1 X0 Y0 Z0.2\nG2 X20 Y0 I10 J0 E1\n");
+        let hoch = p.segs.iter().map(|s| s[1]).fold(f32::MIN, f32::max);
+        assert!((hoch - 10.0).abs() < 0.05, "{hoch}");
+        // Vollkreis (Start = Ende) und Radius-Form.
+        let p = parse("G90\nM83\n;LAYER_CHANGE\nG1 X0 Y0 Z0.2\nG2 X0 Y0 I5 J0 E1\n");
+        assert!(p.segs.len() > 30);
+        let p = parse("G90\nM83\n;LAYER_CHANGE\nG1 X0 Y0 Z0.2\nG3 X20 Y0 R10 E1\n");
+        let tief = p.segs.iter().map(|s| s[1]).fold(f32::MAX, f32::min);
+        assert!((tief + 10.0).abs() < 0.05, "R-Form: {tief}");
+    }
+
     const SAMPLE: &str = "\
 ; generated by OrcaSlicer
 ; estimated printing time (normal mode) = 1h 2m 3s
@@ -279,8 +365,12 @@ G2 X35 Y30 I5 J0 E0.3
         let p = parse(SAMPLE);
         assert_eq!(p.layers.len(), 2);
         assert_eq!(p.layers[0], Layer { z: 0.2, first: 0, count: 2 });
-        assert_eq!(p.layers[1], Layer { z: 0.4, first: 2, count: 2 });
-        assert_eq!(p.types, vec![12, 1, 4, 4]);
+        // Schicht 2 enthält einen Bogen (G2), der in viele kurze Stücke zerlegt wird.
+        let n = p.segs.len() as u32;
+        assert!(n > 4);
+        assert_eq!(p.layers[1], Layer { z: 0.4, first: 2, count: n - 2 });
+        assert_eq!(&p.types[..3], &[12, 1, 4]);
+        assert!(p.types[3..].iter().all(|&t| t == 4));
         assert_eq!(p.segs[0], [10.0, 10.0, 0.2, 20.0, 10.0, 0.2]);
     }
 
@@ -330,7 +420,8 @@ G2 X35 Y30 I5 J0 E0.3
         let b = p.to_bytes();
         assert_eq!(&b[0..4], b"NXG1");
         assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 2);
-        assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()), 4);
-        assert_eq!(b.len(), 12 + 2 * 12 + 4 * 24 + 4);
+        let n = p.segs.len();
+        assert_eq!(u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize, n);
+        assert_eq!(b.len(), 12 + 2 * 12 + n * 24 + n);
     }
 }
