@@ -1,0 +1,13 @@
+# Bambu Lab A1 mini mit 0,4-mm-Düse und den Standardprofilen aus OrcaSlicer.
+# Eigene Änderungen stehen unter [maschine.orca], [prozess.orca] und [filament.orca].
+
+name = "Bambu Lab A1 mini"
+
+[maschine]
+basis = "Bambu Lab A1 mini 0.4 nozzle"
+
+[prozess]
+basis = "0.20mm Standard @BBL A1M"
+
+[filament]
+basis = "Bambu PLA Basic @BBL A1M"

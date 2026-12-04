@@ -23,6 +23,8 @@ Befehle:
   orca-json --profil P.toml --ausgabe DIR     Orca-Profile aus Nexus-Profil erzeugen
   platte --profil P.toml [--orca PFAD] [--ausgabe DIR] DATEI@X,Y[,DREHUNG[,SKALIERUNG]]...
                                               Modelle an festen Positionen slicen (ohne Anordnen)
+  aufloesen --profil P.toml [--orca PFAD] [--ausgabe DIR]
+                                              Profil von Orca vollständig auflösen lassen (JSON)
   gcode-info DATEI.gcode                      Druckzeit, Filament, Schichten, Umriss der Bahnen
   vergleich [--nur-befehle] A.gcode B.gcode   G-Code vergleichen (Exit 0 = gleich)
   finde-orca                                  Orca-Installation suchen
@@ -36,6 +38,7 @@ fn main() -> ExitCode {
         Some("vergleich") => cmd_vergleich(&args[1..]),
         Some("platte") => cmd_platte(&args[1..]),
         Some("gcode-info") => cmd_gcode_info(&args[1..]),
+        Some("aufloesen") => cmd_aufloesen(&args[1..]),
         Some("finde-orca") => OrcaCli::locate().map(|c| println!("{}", c.binary.display())).map(|_| ExitCode::SUCCESS).map_err(|e| e.to_string()),
         _ => {
             eprint!("{HILFE}");
@@ -213,5 +216,30 @@ fn cmd_gcode_info(args: &[String]) -> Result<ExitCode, String> {
     let text = std::fs::read_to_string(datei).map_err(|e| format!("{datei}: {e}"))?;
     let p = nexus_slicer_lib::gcode_preview::parse(&text);
     println!("{}", serde_json::to_string_pretty(&p.info).map_err(|e| e.to_string())?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_aufloesen(args: &[String]) -> Result<ExitCode, String> {
+    let mut profil: Option<PathBuf> = None;
+    let mut orca: Option<PathBuf> = None;
+    let mut ausgabe = std::env::temp_dir().join("nexus-aufloesen");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--profil" => profil = Some(take_value(args, &mut i, "--profil")?.into()),
+            "--orca" => orca = Some(take_value(args, &mut i, "--orca")?.into()),
+            "--ausgabe" => ausgabe = take_value(args, &mut i, "--ausgabe")?.into(),
+            o => return Err(format!("Unbekannte Option {o}")),
+        }
+        i += 1;
+    }
+    let profil = profil.ok_or("--profil angeben")?;
+    let cli = match orca {
+        Some(p) => OrcaCli::new(p),
+        None => OrcaCli::locate().map_err(|e| e.to_string())?,
+    };
+    let p = ProfileSource::Nexus(NexusProfile::load(&profil).map_err(|e| e.to_string())?);
+    let m = cli.resolve(&p, &ausgabe).map_err(|e| e.to_string())?;
+    println!("{}", serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?);
     Ok(ExitCode::SUCCESS)
 }

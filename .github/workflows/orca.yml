@@ -127,6 +127,25 @@ jobs:
           print("OK: Orca übernimmt die Platzierung aus der 3MF")
           PY
 
+      - name: D) Bambu Lab A1 mini – Profil von Orca auflösen lassen und slicen
+        run: |
+          set -o pipefail
+          src-tauri/target/release/nexus-cli aufloesen --profil profiles/bambu-a1-mini.toml --orca "$ORCA" --ausgabe out/a1m-aufloesen > out/a1m-einstellungen.json
+          python3 - <<'PY'
+          import json
+          s = json.load(open("out/a1m-einstellungen.json"))
+          print(len(s), "Einstellungen")
+          for k in ["printable_area", "printable_height", "nozzle_diameter", "layer_height", "sparse_infill_density",
+                    "filament_type", "nozzle_temperature", "printer_model", "print_settings_id", "filament_settings_id"]:
+              print(f"  {k} = {s.get(k)}")
+          assert s["printable_area"] == ["0x0", "180x0", "180x180", "0x180"], "Bett des A1 mini erwartet"
+          assert s["layer_height"] == "0.2"
+          assert s["filament_type"] == ["PLA"]
+          PY
+          src-tauri/target/release/nexus-cli platte --profil profiles/bambu-a1-mini.toml --orca "$ORCA" --ausgabe out/a1m \
+            tests/fixtures/wuerfel_20mm.stl@90,90 2>&1 | tail -3
+          src-tauri/target/release/nexus-cli gcode-info out/a1m/plate_1.gcode
+
       - name: Ergebnisse hochladen
         if: always()
         uses: actions/upload-artifact@v4

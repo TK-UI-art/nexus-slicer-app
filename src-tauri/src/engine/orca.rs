@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::{EngineError, Progress, SliceJob, SliceResult, SlicingEngine};
-use crate::profile::OrcaProfilePaths;
+use crate::profile::{OrcaProfilePaths, ProfileSource};
 
 /// Umgebungsvariable, mit der sich der Orca-Pfad fest vorgeben lässt.
 pub const ORCA_PATH_ENV: &str = "NEXUS_ORCA_PATH";
@@ -232,6 +232,40 @@ impl OrcaCli {
         install_user_presets(&self.data_dir, profiles)
     }
 
+    /// Lässt Orca die Profile vollständig auflösen (`--export-settings -`) und gibt
+    /// die zusammengeführten Einstellungen von Maschine, Prozess und Filament zurück.
+    /// `work_dir` nimmt die erzeugten Profildateien und Orcas Protokolle auf.
+    pub fn resolve(&self, profiles: &ProfileSource, work_dir: &Path) -> Result<serde_json::Map<String, serde_json::Value>, EngineError> {
+        fs::create_dir_all(work_dir)?;
+        let work_dir = fs::canonicalize(work_dir)?;
+        let generated = profiles.materialize(&work_dir.join("profile"))?;
+        let installed = self.prepare(&generated)?;
+        let mut args: Vec<OsString> = vec!["--datadir".into(), self.data_dir.clone().into_os_string()];
+        args.push("--load-settings".into());
+        let mut ls = OsString::from(installed.machine.as_os_str());
+        ls.push(";");
+        ls.push(installed.process.as_os_str());
+        args.push(ls);
+        if !installed.filaments.is_empty() {
+            let mut lf = OsString::new();
+            for (i, f) in installed.filaments.iter().enumerate() {
+                if i > 0 {
+                    lf.push(";");
+                }
+                lf.push(f.as_os_str());
+            }
+            args.push("--load-filaments".into());
+            args.push(lf);
+        }
+        args.extend(["--export-settings".into(), "-".into()]);
+        let out = Command::new(&self.binary).args(&args).current_dir(&work_dir).output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() {
+            return Err(EngineError::Failed { code: out.status.code(), log: error_tail(&out.stdout, &out.stderr) });
+        }
+        parse_exported_settings(&stdout).ok_or_else(|| EngineError::NoOutput(error_tail(&out.stdout, &out.stderr)))
+    }
+
     /// Baut die Argumentliste für Orca. Reine Funktion, damit sie testbar ist.
     pub fn build_args(&self, job: &SliceJob, profiles: &OrcaProfilePaths) -> Vec<OsString> {
         let join = |paths: &[&Path]| -> OsString {
@@ -345,6 +379,16 @@ impl ProgressPipe {
 impl Drop for ProgressPipe {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Liest Orcas `--export-settings -`-Ausgabe. Vor dem JSON können Protokollzeilen stehen.
+pub fn parse_exported_settings(stdout: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let start = stdout.find('{')?;
+    let end = stdout.rfind('}')?;
+    match serde_json::from_str::<serde_json::Value>(&stdout[start..=end]).ok()? {
+        serde_json::Value::Object(m) => Some(m),
+        _ => None,
     }
 }
 
@@ -559,6 +603,13 @@ mod tests {
         assert_eq!(inst.filaments[0], data.join("user/default/filament/f.json"));
         assert!(!data.join("user/default/machine/alt.json").exists(), "alte Profile entfernt");
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn export_ausgabe_wird_gelesen() {
+        let m = parse_exported_settings("Info: lade\n{\"layer_height\": \"0.2\", \"nozzle_temperature\": [\"220\"]}\n").unwrap();
+        assert_eq!(m["layer_height"], "0.2");
+        assert!(parse_exported_settings("kein json").is_none());
     }
 
     #[test]
