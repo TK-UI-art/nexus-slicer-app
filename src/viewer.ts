@@ -36,7 +36,7 @@ export const TEIL_FARBEN: Record<TeilTyp, string> = {
   support_enforcer: "#2f8be8",
 };
 
-export type Werkzeug = "verschieben" | "drehen" | "skalieren" | "flaeche" | "schneiden" | null;
+export type Werkzeug = "verschieben" | "drehen" | "skalieren" | "flaeche" | "schneiden" | "schichthoehe" | null;
 
 /** Farben je Linientyp (Index wie TYPE_NAMES im Rust-Teil). */
 export const TYP_FARBEN = [
@@ -98,6 +98,7 @@ export class Viewer {
   private teile = new Map<number, { mesh: THREE.Mesh; hz: number; obj: number; typ: TeilTyp }>();
   private ausgewaehltTeil: number | null = null;
   private schnittEbene: THREE.Mesh;
+  private bereichKasten: THREE.Mesh;
 
   /** Wird bei Auswahl (oder Abwahl mit null) aufgerufen; `teil` = angeklicktes Teil. */
   onAuswahl: (id: number | null, teil: number | null) => void = () => {};
@@ -172,6 +173,15 @@ export class Viewer {
     this.schnittEbene.visible = false;
     this.schnittEbene.renderOrder = 5;
     this.scene.add(this.schnittEbene);
+
+    this.bereichKasten = new THREE.Mesh(
+      new THREE.BoxGeometry(1, 1, 1),
+      new THREE.MeshBasicMaterial({ color: "#4aa8e8", transparent: true, opacity: 0.22, depthWrite: false }),
+    );
+    this.bereichKasten.add(new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)), new THREE.LineBasicMaterial({ color: "#2f7fb8" })));
+    this.bereichKasten.visible = false;
+    this.bereichKasten.renderOrder = 6;
+    this.scene.add(this.bereichKasten);
 
     new ResizeObserver(() => this.groesse()).observe(canvas);
     canvas.addEventListener("pointerdown", (e) => this.druck(e));
@@ -454,6 +464,21 @@ export class Viewer {
 
   // ------------------------------------------------------------ Werkzeuge
 
+  /** Zeigt einen Höhenbereich (von–bis über dem Bett) um das Modell `id` (null = ausblenden). */
+  zeigeBereich(id: number | null, von = 0, bis = 0): void {
+    const u = id === null ? null : this.umriss(id);
+    if (!u || bis <= von) {
+      this.bereichKasten.visible = false;
+      this.render();
+      return;
+    }
+    const rand = 4;
+    this.bereichKasten.scale.set(u.max.x - u.min.x + 2 * rand, u.max.y - u.min.y + 2 * rand, bis - von);
+    this.bereichKasten.position.set((u.min.x + u.max.x) / 2, (u.min.y + u.max.y) / 2, (von + bis) / 2);
+    this.bereichKasten.visible = this.modus === "vorbereiten";
+    this.render();
+  }
+
   /** Zeigt die Schnittebene in Höhe `z` um das Modell `id` (null = ausblenden). */
   zeigeSchnitt(id: number | null, z = 0): void {
     const u = id === null ? null : this.umriss(id);
@@ -703,7 +728,7 @@ export class Viewer {
     for (const o of this.modelle.values()) o.mesh.visible = m === "vorbereiten";
     this.vorschauGruppe.visible = m === "vorschau";
     this.flaechenMarke.visible = false;
-    if (m !== "vorbereiten") this.schnittEbene.visible = false;
+    if (m !== "vorbereiten") this.schnittEbene.visible = this.bereichKasten.visible = false;
     this.aktualisiereGizmo();
     this.canvas.style.cursor = "grab";
     this.render();

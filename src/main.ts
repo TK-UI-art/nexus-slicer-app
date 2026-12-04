@@ -7,7 +7,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import * as THREE from "three";
 import { Lage, Schicht, TEIL_FARBEN, TYP_FARBEN, TYP_NAMEN, TeilLage, TeilTyp, Viewer, Werkzeug, neueLage } from "./viewer";
 import {
-  Art, Basis, Einstellungsfenster, Katalog, KatalogEintrag, ObjektQuelle, Profilstand, anzeigeWert, katalog, orcaText, passende, schema,
+  Art, Basis, Einstellungsfenster, Katalog, KatalogEintrag, ObjektQuelle, Profilstand, alsText, anzeigeWert, katalog, orcaText, passende, schema,
 } from "./einstellungen";
 
 // ------------------------------------------------------------------ Typen
@@ -37,6 +37,17 @@ interface PlattenObjekt extends ModellInfo {
   /** Eigene Orca-Einstellungen nur für dieses Objekt. */
   einstellungen: Record<string, unknown>;
   teile: Teil[];
+  /** Höhenbereiche mit eigenen Einstellungen (mm über dem Objektboden). */
+  bereiche: Bereich[];
+  /** Variable Schichthöhe: Paare (z, Höhe) wie in Orca, oder null. */
+  schichtprofil: number[] | null;
+}
+
+interface Bereich {
+  uid: number;
+  von: number;
+  bis: number;
+  einstellungen: Record<string, unknown>;
 }
 
 /** Modifier, negativer Körper, Stützen-Blocker/-Erzwinger oder weiteres Teil eines Objekts. */
@@ -94,6 +105,7 @@ let engine: EngineStatus | null = null;
 let objekte: PlattenObjekt[] = [];
 let auswahl: number | null = null;
 let auswahlTeil: number | null = null;
+let auswahlBereich: number | null = null;
 let ergebnis: SliceAntwort | null = null;
 let schichten: Schicht[] = [];
 let beschaeftigt = false;
@@ -447,6 +459,27 @@ function zeigeModelle(): void {
       }
       box.append(tk);
     }
+    for (const b of o.bereiche) {
+      const bn = Object.keys(b.einstellungen).length;
+      const bk = kachel(
+        `<i class="tfarbe"></i><b>Höhenbereich ${zahl(b.von, 1)}–${zahl(b.bis, 1)} mm</b>${bn ? `<em class="obz">${bn}</em>` : ""}`,
+        o.id === auswahl && auswahlBereich === b.uid,
+        () => waehleBereich(o, b),
+        "teil bereich" + (bn ? " chg" : ""),
+      );
+      bk.append(knopf("gear", "Einstellungen für diesen Höhenbereich", ICON_ZAHNRAD, (e) => {
+        e.stopPropagation();
+        waehleBereich(o, b);
+        oeffneBereichEinstellungen(o, b);
+      }));
+      box.append(bk);
+    }
+    if (o.schichtprofil) {
+      box.append(kachel(`<i class="tfarbe" style="background:#9a5cc4"></i><b>Variable Schichthöhe</b>`, false, () => {
+        waehle(o.id);
+        setzeWerkzeug("schichthoehe");
+      }, "teil"));
+    }
   }
   box.append(kachel(`${ICON_PLUS}<b>Modell hinzufügen …</b>`, false, waehleDateien, "add"));
   $("k2n").textContent = objekte.length > 1 ? `${objekte.length} Modelle` : "";
@@ -566,12 +599,19 @@ class TeilMenue {
             formen.map(([f, n]) => `<button type="button" data-t="${t}" data-f="${f}" title="${TEIL_NAMEN[t]}: ${n}">${ICON_KOERPER[f]}</button>`).join("") +
             `</div>`,
         )
-        .join("");
+        .join("") +
+      `<div class="tmr"><span><i class="tfarbe" style="background:#4aa8e8"></i>Höhenbereich</span><button type="button" data-b="1" title="Höhenbereich mit eigenen Einstellungen">${ICON_PLUS}</button></div>` +
+      `<div class="tmr"><span><i class="tfarbe" style="background:#9a5cc4"></i>Variable Schichthöhe</span><button type="button" data-v="1" title="Variable Schichthöhe bearbeiten">${ICON_PLUS}</button></div>`;
     for (const b of this.el.querySelectorAll<HTMLButtonElement>("button")) {
       b.addEventListener("click", () => {
         const obj = this.objekt;
         this.schliessen();
-        if (obj) fuegeTeilHinzu(obj, b.dataset.t as TeilTyp, b.dataset.f!);
+        if (!obj) return;
+        if (b.dataset.b) fuegeBereichHinzu(obj);
+        else if (b.dataset.v) {
+          waehle(obj.id);
+          setzeWerkzeug("schichthoehe");
+        } else fuegeTeilHinzu(obj, b.dataset.t as TeilTyp, b.dataset.f!);
       });
     }
     const r = anker.getBoundingClientRect();
@@ -679,7 +719,14 @@ async function setzeAufPlatte(info: ModellInfo, vorlage?: PlattenObjekt): Promis
   const daten = await geometrie(info.id);
   const lage: Lage = vorlage ? structuredClone(vorlage.lage) : neueLage();
   const teile: Teil[] = vorlage ? structuredClone(vorlage.teile).map((t) => ({ ...t, uid: naechsteTeilNr++ })) : [];
-  const obj: PlattenObjekt = { ...info, lage, einstellungen: vorlage ? structuredClone(vorlage.einstellungen) : {}, teile };
+  const obj: PlattenObjekt = {
+    ...info,
+    lage,
+    einstellungen: vorlage ? structuredClone(vorlage.einstellungen) : {},
+    teile,
+    bereiche: vorlage ? structuredClone(vorlage.bereiche).map((b) => ({ ...b, uid: naechsteTeilNr++ })) : [],
+    schichtprofil: vorlage?.schichtprofil ? [...vorlage.schichtprofil] : null,
+  };
   objekte.push(obj);
   viewer.fuegeModellHinzu(info.id, daten, lage);
   for (const t of teile) viewer.fuegeTeilHinzu(info.id, t.uid, await geometrie(t.id), t.typ, t.lage);
@@ -775,9 +822,10 @@ function pruefePlatte(): boolean {
   return schlecht.size === 0;
 }
 
-function waehle(id: number | null, teil: number | null = null): void {
+function waehle(id: number | null, teil: number | null = null, bereich: number | null = null): void {
   auswahl = id;
   auswahlTeil = id === null ? null : teil;
+  auswahlBereich = id === null || teil !== null ? null : bereich;
   viewer.waehle(id, auswahlTeil);
   zeigeAuswahl();
   zeigeModelle();
@@ -815,7 +863,9 @@ function zeigeAuswahl(): void {
   const z = ziel();
   const o = z?.o;
   zeigeSchnittPanel();
-  $("epop").hidden = !o || modus !== "vorbereiten" || werkzeug === "schneiden";
+  zeigeBereichPanel();
+  zeigeSchichtPanel();
+  $("epop").hidden = !o || modus !== "vorbereiten" || werkzeug === "schneiden" || werkzeug === "schichthoehe" || auswahlBereich !== null;
   for (const b of ["bRotL", "bRotR", "bDup", "bDel"]) $<HTMLButtonElement>(b).disabled = !o;
   $<HTMLButtonElement>("bArr").disabled = !objekte.length;
   $<HTMLButtonElement>("bUndo").disabled = !rueck.length;
@@ -847,6 +897,7 @@ function zeigeAuswahl(): void {
 }
 
 function nachAenderung(): void {
+  pruefeSchichtprofile();
   zeigeAuswahl();
   zeigeModelle();
   pruefePlatte();
@@ -877,6 +928,14 @@ function dreheUm(achse: "x" | "y" | "z", grad: number): void {
 function entferneAuswahl(): void {
   const o = objekte.find((x) => x.id === auswahl);
   if (!o || beschaeftigt) return;
+  const b = o.bereiche.find((x) => x.uid === auswahlBereich);
+  if (b) {
+    merke();
+    o.bereiche = o.bereiche.filter((x) => x !== b);
+    waehle(o.id);
+    nachAenderung();
+    return;
+  }
   const t = o.teile.find((x) => x.uid === auswahlTeil);
   if (t) {
     merke();
@@ -961,10 +1020,10 @@ let werkzeug: Werkzeug = null;
 function setzeWerkzeug(w: Werkzeug): void {
   werkzeug = werkzeug === w ? null : w;
   viewer.setzeWerkzeug(werkzeug);
-  for (const [id, x] of [["bMov", "verschieben"], ["bRot", "drehen"], ["bSkal", "skalieren"], ["bFl", "flaeche"], ["bCut", "schneiden"]] as const) {
+  for (const [id, x] of [["bMov", "verschieben"], ["bRot", "drehen"], ["bSkal", "skalieren"], ["bFl", "flaeche"], ["bCut", "schneiden"], ["bVar", "schichthoehe"]] as const) {
     $(id).setAttribute("aria-pressed", String(werkzeug === x));
   }
-  if (werkzeug === "schneiden" && auswahlTeil !== null) waehle(auswahl);
+  if ((werkzeug === "schneiden" || werkzeug === "schichthoehe") && (auswahlTeil !== null || auswahlBereich !== null)) waehle(auswahl);
   zeigeAuswahl();
   if (werkzeug === "flaeche") status("Auf Fläche legen: die Fläche anklicken, die unten liegen soll.", "info");
   else if ($("status").textContent?.startsWith("Auf Fläche")) status("", "info");
@@ -1042,6 +1101,7 @@ $("bRot").addEventListener("click", () => setzeWerkzeug("drehen"));
 $("bSkal").addEventListener("click", () => setzeWerkzeug("skalieren"));
 $("bFl").addEventListener("click", () => setzeWerkzeug("flaeche"));
 $("bCut").addEventListener("click", () => setzeWerkzeug("schneiden"));
+$("bVar").addEventListener("click", () => setzeWerkzeug("schichthoehe"));
 $("bRotL").addEventListener("click", () => dreheUm("z", 90));
 $("bRotR").addEventListener("click", () => dreheUm("z", -90));
 $("bDup").addEventListener("click", kopiereAuswahl);
@@ -1072,6 +1132,299 @@ window.addEventListener("keydown", (e) => {
     if (!beschaeftigt) anordnen();
   } else return;
   e.preventDefault();
+});
+
+// ------------------------------------------------------------------ Höhenbereiche
+
+function waehleBereich(o: PlattenObjekt, b: Bereich): void {
+  if (werkzeug) setzeWerkzeug(null);
+  waehle(o.id, null, b.uid);
+}
+
+function objektHoehe(o: PlattenObjekt): number {
+  return viewer.umriss(o.id)?.max.z ?? o.groesse[2];
+}
+
+function fuegeBereichHinzu(o: PlattenObjekt): void {
+  merke();
+  const h = objektHoehe(o);
+  // Vorschlag: oberes Drittel mit halber Schichthöhe (typisch für feine Details oben).
+  const von = Math.round(h * 0.66 * 10) / 10;
+  const b: Bereich = { uid: naechsteTeilNr++, von, bis: Math.round(h * 10) / 10, einstellungen: {} };
+  const sh = parseFloat(alsText(stand?.wert("layer_height")));
+  if (Number.isFinite(sh)) b.einstellungen.layer_height = String(Math.round((sh / 2) * 100) / 100);
+  o.bereiche.push(b);
+  o.bereiche.sort((x, y) => x.von - y.von);
+  waehleBereich(o, b);
+  nachAenderung();
+}
+
+function oeffneBereichEinstellungen(o: PlattenObjekt, b: Bereich): void {
+  if (!stand || !fenster) return;
+  const st = stand;
+  let gemerkt = false;
+  let timer = 0;
+  fenster.oeffneQuelle(
+    new ObjektQuelle(
+      st,
+      () => `${zahl(b.von, 1)}–${zahl(b.bis, 1)} mm (${o.name})`,
+      () => b.einstellungen,
+      (vorher) => {
+        if (!gemerkt) {
+          const jetzt = b.einstellungen;
+          b.einstellungen = vorher;
+          merke();
+          b.einstellungen = jetzt;
+          gemerkt = true;
+        }
+        clearTimeout(timer);
+        timer = window.setTimeout(() => (gemerkt = false), 1500);
+        nachAenderung();
+      },
+      (k) => (k in o.einstellungen ? o.einstellungen[k] : st.wert(k)),
+      "Höhenbereich",
+    ),
+  );
+}
+
+function zeigeBereichPanel(): void {
+  const o = objekte.find((x) => x.id === auswahl);
+  const b = o?.bereiche.find((x) => x.uid === auswahlBereich);
+  const an = !!b && modus === "vorbereiten" && !werkzeug;
+  $("bpop").hidden = !an;
+  if (!an || !o || !b) {
+    viewer.zeigeBereich(null);
+    return;
+  }
+  $("bName").textContent = `Höhenbereich · ${o.name}`;
+  const setze = (id: string, v: string) => {
+    const el = $<HTMLInputElement>(id);
+    if (document.activeElement !== el) el.value = v;
+  };
+  setze("bVon", String(b.von));
+  setze("bBis", String(b.bis));
+  setze("bSh", alsText(b.einstellungen.layer_height ?? o.einstellungen.layer_height ?? stand?.wert("layer_height")));
+  const u = viewer.umriss(o.id);
+  viewer.zeigeBereich(o.id, (u?.min.z ?? 0) + b.von, (u?.min.z ?? 0) + Math.min(b.bis, objektHoehe(o)));
+}
+
+function aendereBereich(f: (b: Bereich, o: PlattenObjekt) => void): void {
+  const o = objekte.find((x) => x.id === auswahl);
+  const b = o?.bereiche.find((x) => x.uid === auswahlBereich);
+  if (!o || !b) return;
+  merke();
+  f(b, o);
+  if (b.bis < b.von) [b.von, b.bis] = [b.bis, b.von];
+  o.bereiche.sort((x, y) => x.von - y.von);
+  nachAenderung();
+  fenster?.aktualisiere();
+}
+$("bVon").addEventListener("change", (e) => {
+  const v = zahlAus(e.target as HTMLInputElement);
+  if (Number.isFinite(v) && v >= 0) aendereBereich((b) => (b.von = v));
+});
+$("bBis").addEventListener("change", (e) => {
+  const v = zahlAus(e.target as HTMLInputElement);
+  if (Number.isFinite(v) && v > 0) aendereBereich((b) => (b.bis = v));
+});
+$("bSh").addEventListener("change", (e) => {
+  const v = zahlAus(e.target as HTMLInputElement);
+  if (Number.isFinite(v) && v > 0) aendereBereich((b) => (b.einstellungen.layer_height = String(v)));
+});
+$("bEntf").addEventListener("click", entferneAuswahl);
+
+// ------------------------------------------------------------------ Variable Schichthöhe
+
+interface SchichtParameter {
+  erste: number;
+  normal: number;
+  min: number;
+  max: number;
+}
+
+function schichtParameter(o?: PlattenObjekt): SchichtParameter {
+  const wert = (k: string) => parseFloat(alsText(o && k in o.einstellungen ? o.einstellungen[k] : stand?.wert(k)));
+  const normal = wert("layer_height") || 0.2;
+  const erste = wert("initial_layer_print_height") || normal;
+  const duese = wert("nozzle_diameter") || 0.4;
+  const min = wert("min_layer_height") || 0.07;
+  const max = wert("max_layer_height") || 0.75 * duese;
+  return { erste, normal, min: Math.min(min, normal), max: Math.max(max, normal) };
+}
+
+/** Gleichmäßiges Profil zum Bearbeiten: alle 0,5 mm ein Punkt. */
+function gleichmaessigesProfil(o: PlattenObjekt): number[] {
+  const p = schichtParameter(o);
+  const h = objektHoehe(o);
+  const r = [0, p.erste, p.erste, p.erste];
+  for (let z = p.erste; z < h - 1e-6; z += 0.5) r.push(Math.round(z * 1000) / 1000, p.normal);
+  r.push(h, p.normal);
+  return r;
+}
+
+/** Profile passen nur zur Höhe, für die sie berechnet wurden (wie in Orca: nach Skalieren/Drehen verworfen). */
+function pruefeSchichtprofile(): void {
+  for (const o of objekte) {
+    const p = o.schichtprofil;
+    if (!p) continue;
+    if (Math.abs(p[p.length - 2] - objektHoehe(o)) > 0.05) {
+      o.schichtprofil = null;
+      status(`Variable Schichthöhe von „${o.name}“ zurückgesetzt, weil sich die Höhe geändert hat.`, "info");
+    }
+  }
+}
+
+let vZiehen = false;
+
+function zeigeSchichtPanel(): void {
+  const o = objekte.find((x) => x.id === auswahl);
+  const an = werkzeug === "schichthoehe" && !!o && modus === "vorbereiten";
+  $("vpop").hidden = !an;
+  if (!an || !o) return;
+  $("vName").textContent = `Variable Schichthöhe · ${o.name}`;
+  const q = Number($<HTMLInputElement>("vQ").value);
+  $("vQt").textContent = q < 0.34 ? "fein" : q > 0.66 ? "schnell" : "mittel";
+  zeichneProfil(o);
+}
+
+function zeichneProfil(o: PlattenObjekt): void {
+  const cv = $<HTMLCanvasElement>("vCv");
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (cv.width !== 276 * dpr) {
+    cv.width = 276 * dpr;
+    cv.height = 250 * dpr;
+  }
+  const g = cv.getContext("2d")!;
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const W = 276, H = 250, L = 46, R = 10, T = 10, B = 22;
+  const css = getComputedStyle(document.documentElement);
+  const farbe = (n: string, f: string) => css.getPropertyValue(n).trim() || f;
+  g.clearRect(0, 0, W, H);
+  const p = schichtParameter(o);
+  const hoehe = objektHoehe(o);
+  const profil = o.schichtprofil ?? gleichmaessigesProfil(o);
+  const x = (h: number) => L + ((h - p.min) / (p.max - p.min || 1)) * (W - L - R);
+  const y = (z: number) => H - B - (z / (hoehe || 1)) * (H - T - B);
+  g.font = "10px system-ui, sans-serif";
+  g.fillStyle = farbe("--mute", "#888");
+  g.strokeStyle = farbe("--line", "#ccc");
+  g.lineWidth = 1;
+  g.strokeRect(L, T, W - L - R, H - T - B);
+  for (const h of [p.min, p.normal, p.max]) {
+    g.fillText(h.toFixed(2).replace(".", ","), x(h) - 10, H - 7);
+  }
+  g.fillText(`${zahl(hoehe, 1)} mm`, 2, T + 8);
+  g.fillText("0", 2, H - B);
+  g.setLineDash([3, 3]);
+  g.beginPath();
+  g.moveTo(x(p.normal), T);
+  g.lineTo(x(p.normal), H - B);
+  g.stroke();
+  g.setLineDash([]);
+  g.strokeStyle = o.schichtprofil ? "#9a5cc4" : farbe("--mute", "#888");
+  g.lineWidth = 2;
+  g.beginPath();
+  for (let i = 0; i < profil.length; i += 2) {
+    const z = profil[i], h = profil[i + 1];
+    const zn = i + 2 < profil.length ? profil[i + 2] : hoehe;
+    if (i === 0) g.moveTo(x(h), y(z));
+    else g.lineTo(x(h), y(z));
+    g.lineTo(x(h), y(zn));
+  }
+  g.stroke();
+  const n = schichtAnzahl(profil, hoehe);
+  $("vInfo").textContent = o.schichtprofil ? `Eigenes Profil · etwa ${n} Schichten` : `Gleichmäßig ${zahl(p.normal, 2)} mm · ${n} Schichten`;
+}
+
+/** Ungefähre Schichtanzahl: Schichthöhe wird aus dem Profil an der jeweiligen Höhe gelesen. */
+function schichtAnzahl(profil: number[], hoehe: number): number {
+  const hBei = (z: number) => {
+    let h = profil[1];
+    for (let i = 0; i < profil.length; i += 2) if (profil[i] <= z + 1e-9) h = profil[i + 1];
+    return h;
+  };
+  let z = 0, n = 0;
+  while (z < hoehe - 1e-6 && n < 100000) {
+    z += Math.max(0.01, hBei(z));
+    n++;
+  }
+  return n;
+}
+
+function profilZiehen(e: PointerEvent): void {
+  const o = objekte.find((x) => x.id === auswahl);
+  if (!o) return;
+  const cv = $<HTMLCanvasElement>("vCv");
+  const r = cv.getBoundingClientRect();
+  const W = 276, H = 250, L = 46, R = 10, T = 10, B = 22;
+  const px = ((e.clientX - r.left) / r.width) * W;
+  const py = ((e.clientY - r.top) / r.height) * H;
+  const p = schichtParameter(o);
+  const hoehe = objektHoehe(o);
+  const ziel = Math.min(p.max, Math.max(p.min, p.min + ((px - L) / (W - L - R)) * (p.max - p.min)));
+  const z0 = ((H - B - py) / (H - T - B)) * hoehe;
+  if (!o.schichtprofil) o.schichtprofil = gleichmaessigesProfil(o);
+  const band = (e.shiftKey ? 0.25 : 0.08) * hoehe + 0.5;
+  const prof = o.schichtprofil;
+  // Die erste Schicht bleibt fest (Einträge 0–3).
+  for (let i = 4; i < prof.length; i += 2) {
+    const d = Math.abs(prof[i] - z0);
+    if (d >= band) continue;
+    const w = Math.cos((d / band) * (Math.PI / 2));
+    prof[i + 1] = Math.round((prof[i + 1] + (ziel - prof[i + 1]) * w * 0.35) * 1000) / 1000;
+  }
+  zeichneProfil(o);
+}
+
+const vCv = $<HTMLCanvasElement>("vCv");
+vCv.addEventListener("pointerdown", (e) => {
+  if (!objekte.find((x) => x.id === auswahl)) return;
+  merke();
+  vZiehen = true;
+  vCv.setPointerCapture(e.pointerId);
+  profilZiehen(e);
+});
+vCv.addEventListener("pointermove", (e) => vZiehen && profilZiehen(e));
+const vEnde = () => {
+  if (!vZiehen) return;
+  vZiehen = false;
+  nachAenderung();
+};
+vCv.addEventListener("pointerup", vEnde);
+vCv.addEventListener("pointercancel", vEnde);
+
+$("vQ").addEventListener("input", () => zeigeSchichtPanel());
+$("vAdapt").addEventListener("click", async () => {
+  const o = objekte.find((x) => x.id === auswahl);
+  if (!o) return;
+  try {
+    const profil = await invoke<number[]>("schichthoehe_adaptiv", {
+      id: o.id,
+      matrix: viewer.matrix3mf(o.id),
+      parameter: schichtParameter(o),
+      qualitaet: Number($<HTMLInputElement>("vQ").value),
+    });
+    merke();
+    o.schichtprofil = profil;
+    nachAenderung();
+  } catch (e) {
+    status(`Adaptive Schichthöhe fehlgeschlagen: ${e}`);
+  }
+});
+$("vGlatt").addEventListener("click", async () => {
+  const o = objekte.find((x) => x.id === auswahl);
+  if (!o?.schichtprofil) return;
+  const profil = await invoke<number[]>("schichthoehe_glaetten", { profil: o.schichtprofil, parameter: schichtParameter(o), radius: 5, minBehalten: false });
+  merke();
+  o.schichtprofil = profil;
+  nachAenderung();
+});
+$("vReset").addEventListener("click", () => {
+  const o = objekte.find((x) => x.id === auswahl);
+  if (!o?.schichtprofil) return;
+  merke();
+  o.schichtprofil = null;
+  nachAenderung();
 });
 
 // ------------------------------------------------------------------ Schneiden
@@ -1135,7 +1488,7 @@ async function schneide(): Promise<void> {
     if (t.oben ? !behalten.oben : !behalten.unten) continue;
     const lage = neueLage(t.x, t.y);
     if ($<HTMLInputElement>(t.oben ? "cDrehO" : "cDrehU").checked) lage.q = [1, 0, 0, 0]; // 180° um X
-    const obj: PlattenObjekt = { ...t.info, lage, einstellungen: structuredClone(o.einstellungen), teile: [] };
+    const obj: PlattenObjekt = { ...t.info, lage, einstellungen: structuredClone(o.einstellungen), teile: [], bereiche: [], schichtprofil: null };
     objekte.push(obj);
     viewer.fuegeModellHinzu(obj.id, await geometrie(obj.id), lage);
     obj.lage = viewer.lage(obj.id) ?? lage;
@@ -1175,6 +1528,8 @@ interface ProjektDaten {
     lage: Lage;
     einstellungen: Record<string, unknown>;
     teile: { name: string; id?: number; groesse?: [number, number, number]; typ: TeilTyp; lage: TeilLage; einstellungen: Record<string, unknown> }[];
+    bereiche?: { von: number; bis: number; einstellungen: Record<string, unknown> }[];
+    schichtprofil?: number[] | null;
   }[];
 }
 
@@ -1191,6 +1546,8 @@ function projektDaten(): ProjektDaten {
       lage: o.lage,
       einstellungen: o.einstellungen,
       teile: o.teile.map((t) => ({ name: t.name, typ: t.typ, lage: t.lage, einstellungen: t.einstellungen })),
+      bereiche: o.bereiche.map((b) => ({ von: b.von, bis: b.bis, einstellungen: b.einstellungen })),
+      schichtprofil: o.schichtprofil,
     })),
   };
 }
@@ -1203,6 +1560,8 @@ function plattenDaten() {
     platzierung: { x: o.lage.x, y: o.lage.y, matrix: viewer.matrix3mf(o.id) },
     einstellungen: text(o.einstellungen),
     teile: o.teile.map((t) => ({ id: t.id, typ: t.typ, matrix: viewer.teilMatrix3mf(t.uid), einstellungen: text(t.einstellungen) })),
+    bereiche: o.bereiche.map((b) => ({ von: b.von, bis: b.bis, einstellungen: text(b.einstellungen) })),
+    schichtprofil: o.schichtprofil,
   }));
 }
 
@@ -1277,6 +1636,8 @@ async function oeffneProjekt(pfad: string, ersetzen: boolean): Promise<boolean> 
         lage: t.lage,
         einstellungen: t.einstellungen ?? {},
       })),
+      bereiche: (od.bereiche ?? []).map((b) => ({ uid: naechsteTeilNr++, von: b.von, bis: b.bis, einstellungen: b.einstellungen ?? {} })),
+      schichtprofil: od.schichtprofil ?? null,
     };
     objekte.push(obj);
     viewer.fuegeModellHinzu(obj.id, await geometrie(obj.id), obj.lage);
@@ -1542,7 +1903,19 @@ async function start(): Promise<void> {
   if (startDateien.length && (await invoke<boolean>("test_autoslice"))) await slicen();
   const testFenster = await invoke<string | null>("test_fenster");
   if (testFenster === "drucker") druckerWahl.oeffne();
-  else if (testFenster?.startsWith("schneiden")) {
+  else if (testFenster?.startsWith("hoehe")) {
+    setTimeout(async () => {
+      const o = objekte[0];
+      if (!o) return;
+      waehle(o.id);
+      fuegeBereichHinzu(o);
+      if (testFenster === "hoehe-bereich") return;
+      setzeWerkzeug("schichthoehe");
+      $<HTMLButtonElement>("vAdapt").click();
+      await new Promise((r) => setTimeout(r, 1500));
+      if (testFenster === "hoehe-slicen") await slicen();
+    }, 1500);
+  } else if (testFenster?.startsWith("schneiden")) {
     setTimeout(async () => {
       const o = objekte[0];
       if (!o) return;

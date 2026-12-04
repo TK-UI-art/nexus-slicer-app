@@ -26,7 +26,9 @@ Befehle:
                                               optional mit eigenen Orca-Einstellungen je Objekt;
                                               --teil TYP:KÖRPER:GRÖSSE@DX,DY,DZ[%SCHLÜSSEL=WERT] hängt an das
                                               vorige Modell einen Grundkörper (wuerfel/zylinder/kugel) als
-                                              modifier_part, negative_part, support_blocker … an
+                                              modifier_part, negative_part, support_blocker … an;
+                                              --bereich VON:BIS%SCHLÜSSEL=WERT setzt einen Höhenbereich,
+                                              --adaptiv QUALITÄT variable Schichthöhe (0 fein … 1 schnell)
   aufloesen --profil P.toml [--orca PFAD] [--ausgabe DIR]
                                               Profil von Orca vollständig auflösen lassen (JSON)
   gcode-info DATEI.gcode                      Druckzeit, Filament, Schichten, Umriss der Bahnen
@@ -161,6 +163,8 @@ fn cmd_platte(args: &[String]) -> Result<ExitCode, String> {
     let mut teile: Vec<(PathBuf, Placement, std::collections::BTreeMap<String, String>)> = Vec::new();
     // Zusatzteile je Objekt: (Objektindex, Typ, Netz, Verschiebung, Einstellungen)
     #[allow(clippy::type_complexity)]
+    let mut bereiche: Vec<(usize, f64, f64, std::collections::BTreeMap<String, String>)> = Vec::new();
+    let mut adaptiv: Vec<(usize, f32)> = Vec::new();
     let mut zusatz: Vec<(usize, String, mesh::Mesh, [f32; 3], std::collections::BTreeMap<String, String>)> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -168,6 +172,25 @@ fn cmd_platte(args: &[String]) -> Result<ExitCode, String> {
             "--profil" => profil = Some(take_value(args, &mut i, "--profil")?.into()),
             "--orca" => orca = Some(take_value(args, &mut i, "--orca")?.into()),
             "--ausgabe" => ausgabe = take_value(args, &mut i, "--ausgabe")?.into(),
+            "--bereich" => {
+                // VON:BIS%schlüssel=wert… – Höhenbereich für das zuletzt genannte Modell.
+                let v = take_value(args, &mut i, "--bereich")?;
+                let obj = teile.len().checked_sub(1).ok_or("--bereich erst nach einem Modell angeben")?;
+                let mut stuecke = v.split('%');
+                let (a, b) = stuecke.next().unwrap_or_default().split_once(':').ok_or("--bereich: erwartet VON:BIS")?;
+                let mut eigene = std::collections::BTreeMap::new();
+                for kv in stuecke.filter(|x| !x.is_empty()) {
+                    let (k, w) = kv.split_once('=').ok_or_else(|| format!("{kv}: erwartet SCHLÜSSEL=WERT"))?;
+                    eigene.insert(k.to_string(), w.to_string());
+                }
+                bereiche.push((obj, a.parse().map_err(|_| "--bereich: VON")?, b.parse().map_err(|_| "--bereich: BIS")?, eigene));
+            }
+            "--adaptiv" => {
+                // QUALITÄT (0 fein … 1 schnell) – variable Schichthöhe für das zuletzt genannte Modell.
+                let v = take_value(args, &mut i, "--adaptiv")?;
+                let obj = teile.len().checked_sub(1).ok_or("--adaptiv erst nach einem Modell angeben")?;
+                adaptiv.push((obj, v.parse().map_err(|_| "--adaptiv: Zahl erwartet")?));
+            }
             "--teil" => {
                 // TYP:KÖRPER:GRÖSSE@DX,DY,DZ[%schlüssel=wert…] – gehört zum zuletzt genannten Modell.
                 let v = take_value(args, &mut i, "--teil")?;
@@ -224,6 +247,14 @@ fn cmd_platte(args: &[String]) -> Result<ExitCode, String> {
         .collect::<Result<_, String>>()?;
     std::fs::create_dir_all(&ausgabe).map_err(|e| e.to_string())?;
     let platte = ausgabe.join("platte.3mf");
+    let profile: Vec<Option<Vec<f64>>> = (0..meshes.len())
+        .map(|i| {
+            adaptiv.iter().find(|a| a.0 == i).map(|&(_, q)| {
+                let p = nexus_slicer_lib::schichthoehe::Parameter { erste: 0.2, normal: 0.2, min: 0.08, max: 0.28 };
+                nexus_slicer_lib::schichthoehe::adaptiv(&meshes[i].1, &teile[i].1.matrix(), p, q)
+            })
+        })
+        .collect();
     let items: Vec<mesh::PlateItem> = meshes
         .iter()
         .zip(&teile)
@@ -242,6 +273,8 @@ fn cmd_platte(args: &[String]) -> Result<ExitCode, String> {
                     mesh::PlatePart { name: typ.as_str(), mesh: zm, subtype: typ.as_str(), matrix, settings: ze }
                 })
                 .collect(),
+            ranges: bereiche.iter().filter(|b| b.0 == i).map(|b| (b.1, b.2, &b.3)).collect(),
+            layer_profile: profile[i].as_deref(),
         })
         .collect();
     mesh::write_plate_3mf(&platte, &items).map_err(|e| e.to_string())?;

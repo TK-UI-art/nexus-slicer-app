@@ -2,6 +2,7 @@ pub mod engine;
 pub mod gcode_compare;
 pub mod gcode_preview;
 pub mod mesh;
+pub mod schichthoehe;
 pub mod schnitt;
 pub mod profile;
 
@@ -325,6 +326,24 @@ fn schneiden(id: u32, matrix: [f32; 12], z: f32, state: State<'_, AppState>) -> 
     Ok(SchnittAntwort { teile, dicht: s.dicht })
 }
 
+fn matrix_aus(v: [f32; 12]) -> mesh::Matrix {
+    mesh::Matrix([[v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]], [v[9], v[10], v[11]]])
+}
+
+/// Adaptive Schichthöhe für ein Modell in seiner Lage (wie Orcas „Adaptiv“).
+#[tauri::command]
+fn schichthoehe_adaptiv(id: u32, matrix: [f32; 12], parameter: schichthoehe::Parameter, qualitaet: f32, state: State<'_, AppState>) -> Result<Vec<f64>, String> {
+    let modelle = state.modelle.lock().unwrap();
+    let m = modelle.get(&id).ok_or("Modell nicht gefunden")?;
+    Ok(schichthoehe::adaptiv(&m.mesh, &matrix_aus(matrix), parameter, qualitaet))
+}
+
+/// Glättet ein Schichthöhenprofil (wie Orcas „Glätten“).
+#[tauri::command]
+fn schichthoehe_glaetten(profil: Vec<f64>, parameter: schichthoehe::Parameter, radius: u32, min_behalten: bool) -> Vec<f64> {
+    schichthoehe::glaetten(&profil, parameter, radius, min_behalten)
+}
+
 /// Erzeugt einen Grundkörper (Würfel, Zylinder, Kugel) als Modell, z. B. für Modifier.
 #[tauri::command]
 fn grundkoerper(art: String, groesse: f32, name: String, state: State<'_, AppState>) -> Result<ModellInfo, String> {
@@ -348,6 +367,19 @@ struct PlattenObjekt {
     einstellungen: BTreeMap<String, String>,
     #[serde(default)]
     teile: Vec<PlattenTeil>,
+    #[serde(default)]
+    bereiche: Vec<HoehenBereich>,
+    #[serde(default)]
+    schichtprofil: Option<Vec<f64>>,
+}
+
+/// Höhenbereich eines Objekts (mm über dem Objektboden) mit eigenen Einstellungen.
+#[derive(Deserialize)]
+struct HoehenBereich {
+    von: f64,
+    bis: f64,
+    #[serde(default)]
+    einstellungen: BTreeMap<String, String>,
 }
 
 /// Modifier, negativer Körper usw.; `matrix` = Lage relativ zum Hauptnetz (3MF, 12 Werte).
@@ -390,7 +422,15 @@ fn schreibe_platte(pfad: &Path, objekte: &[PlattenObjekt], state: &AppState, zus
                 settings: &t.einstellungen,
             });
         }
-        items.push(mesh::PlateItem { name: m.name.as_str(), mesh: &m.mesh, placement: o.platzierung, settings: &o.einstellungen, parts });
+        items.push(mesh::PlateItem {
+            name: m.name.as_str(),
+            mesh: &m.mesh,
+            placement: o.platzierung,
+            settings: &o.einstellungen,
+            parts,
+            ranges: o.bereiche.iter().filter(|b| b.bis > b.von).map(|b| (b.von, b.bis, &b.einstellungen)).collect(),
+            layer_profile: o.schichtprofil.as_deref(),
+        });
     }
     let extra = |ids: &[mesh::PlateIds]| -> Vec<(String, Vec<u8>)> {
         let Some(mut z) = zustand.clone() else { return Vec::new() };
@@ -549,6 +589,8 @@ pub fn run() {
             modell_entfernen,
             grundkoerper,
             schneiden,
+            schichthoehe_adaptiv,
+            schichthoehe_glaetten,
             projekt_speichern,
             projekt_oeffnen,
             platte_slicen,

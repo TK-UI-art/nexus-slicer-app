@@ -504,6 +504,10 @@ pub struct PlateItem<'a> {
     pub settings: &'a BTreeMap<String, String>,
     /// Weitere Teile des Objekts (Modifier, negative Körper, Stützen-Blocker …).
     pub parts: Vec<PlatePart<'a>>,
+    /// Höhenbereiche (von, bis in mm über dem Objektboden) mit eigenen Einstellungen.
+    pub ranges: Vec<(f64, f64, &'a BTreeMap<String, String>)>,
+    /// Variable Schichthöhe: Paare (z, Schichthöhe) wie in Orca.
+    pub layer_profile: Option<&'a [f64]>,
 }
 
 /// Teil eines Objekts. `matrix` ist die Lage relativ zum Hauptnetz des Objekts (3MF-Komponente).
@@ -625,6 +629,34 @@ pub fn write_plate_3mf_mit(path: &Path, items: &[PlateItem], extra: &dyn Fn(&[Pl
     zip.write_all(model.as_bytes())?;
     zip.start_file("Metadata/model_settings.config", opt).map_err(io)?;
     zip.write_all(config.as_bytes())?;
+    // Höhenbereiche und Schichthöhenprofile: Orca zählt die Objekte ab 1 in der Reihenfolge des Bauauftrags.
+    let mut ranges = String::new();
+    let mut profile = String::new();
+    for (i, it) in items.iter().enumerate() {
+        if !it.ranges.is_empty() {
+            ranges.push_str(&format!(" <object id=\"{}\">\n", i + 1));
+            for (von, bis, settings) in &it.ranges {
+                ranges.push_str(&format!("  <range min_z=\"{von}\" max_z=\"{bis}\">\n"));
+                for (k, v) in settings.iter() {
+                    ranges.push_str(&format!("   <option opt_key=\"{}\">{}</option>\n", attr(k), quick_xml::escape::escape(v.as_str())));
+                }
+                ranges.push_str("  </range>\n");
+            }
+            ranges.push_str(" </object>\n");
+        }
+        if let Some(p) = it.layer_profile.filter(|p| p.len() >= 4 && p.len() % 2 == 0) {
+            let werte: Vec<String> = p.iter().map(|v| format!("{v:.6}")).collect();
+            profile.push_str(&format!("object_id={}|{}\n", i + 1, werte.join(";")));
+        }
+    }
+    if !ranges.is_empty() {
+        zip.start_file("Metadata/layer_config_ranges.xml", opt).map_err(io)?;
+        zip.write_all(format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<objects>\n{ranges}</objects>\n").as_bytes())?;
+    }
+    if !profile.is_empty() {
+        zip.start_file("Metadata/layer_heights_profile.txt", opt).map_err(io)?;
+        zip.write_all(profile.as_bytes())?;
+    }
     for (name, daten) in extra(&alle_ids) {
         zip.start_file(name, opt).map_err(io)?;
         zip.write_all(&daten)?;
@@ -703,8 +735,8 @@ mod tests {
         let leer = BTreeMap::new();
         let eigene = BTreeMap::from([("wall_loops".to_string(), "5".to_string()), ("sparse_infill_pattern".to_string(), "gyroid".to_string())]);
         let items = [
-            PlateItem { name: "Würfel <1>", mesh: &cube, placement: Placement::new(50.0, 60.0, 0.0, 1.0), settings: &leer, parts: vec![] },
-            PlateItem { name: "Würfel 2", mesh: &cube, placement: Placement::new(150.0, 150.0, 45.0, 0.5), settings: &eigene, parts: vec![] },
+            PlateItem { name: "Würfel <1>", mesh: &cube, placement: Placement::new(50.0, 60.0, 0.0, 1.0), settings: &leer, parts: vec![], ranges: vec![], layer_profile: None },
+            PlateItem { name: "Würfel 2", mesh: &cube, placement: Placement::new(150.0, 150.0, 45.0, 0.5), settings: &eigene, parts: vec![], ranges: vec![], layer_profile: None },
         ];
         write_plate_3mf(&path, &items).unwrap();
         let back = parse_3mf(&fs::read(&path).unwrap()).unwrap();
@@ -762,6 +794,8 @@ mod tests {
             placement: Placement::new(50.0, 50.0, 0.0, 1.0),
             settings: &leer,
             parts: vec![PlatePart { name: "Modifier", mesh: &klotz, subtype: "modifier_part", matrix: verschoben, settings: &dicht }],
+            ranges: vec![(5.0, 10.0, &dicht)],
+            layer_profile: Some(&[0.0, 0.2, 0.2, 0.2, 10.0, 0.1, 20.0, 0.1]),
         }];
         write_plate_3mf(&path, &items).unwrap();
         let back = parse_3mf(&fs::read(&path).unwrap()).unwrap();
@@ -772,6 +806,12 @@ mod tests {
         zip.by_name("Metadata/model_settings.config").unwrap().read_to_string(&mut cfg).unwrap();
         assert!(cfg.contains(r#"<object id="3">"#), "{cfg}");
         assert!(cfg.contains(r#"<part id="2" subtype="modifier_part">"#) && cfg.contains(r#"key="sparse_infill_density" value="100%""#), "{cfg}");
+        let mut r = String::new();
+        zip.by_name("Metadata/layer_config_ranges.xml").unwrap().read_to_string(&mut r).unwrap();
+        assert!(r.contains(r#"<object id="1">"#) && r.contains(r#"<range min_z="5" max_z="10">"#) && r.contains(r#"<option opt_key="sparse_infill_density">100%</option>"#), "{r}");
+        let mut l = String::new();
+        zip.by_name("Metadata/layer_heights_profile.txt").unwrap().read_to_string(&mut l).unwrap();
+        assert!(l.starts_with("object_id=1|0.000000;0.200000;"), "{l}");
         fs::remove_file(&path).unwrap();
     }
 
@@ -783,13 +823,15 @@ mod tests {
         let leer = BTreeMap::new();
         let path = std::env::temp_dir().join(format!("nexus-projekt-{}.3mf", std::process::id()));
         let items = [
-            PlateItem { name: "A", mesh: &cube, placement: Placement::new(50.0, 50.0, 0.0, 1.0), settings: &leer, parts: vec![] },
+            PlateItem { name: "A", mesh: &cube, placement: Placement::new(50.0, 50.0, 0.0, 1.0), settings: &leer, parts: vec![], ranges: vec![], layer_profile: None },
             PlateItem {
                 name: "B",
                 mesh: &cube,
                 placement: Placement::new(100.0, 50.0, 0.0, 1.0),
                 settings: &leer,
                 parts: vec![PlatePart { name: "K", mesh: &kugel, subtype: "negative_part", matrix: Matrix::IDENTITY, settings: &leer }],
+                ranges: vec![],
+                layer_profile: None,
             },
         ];
         write_plate_3mf_mit(&path, &items, &|ids| {
