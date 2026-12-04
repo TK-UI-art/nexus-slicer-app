@@ -5,7 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import * as THREE from "three";
-import { Lage, Schicht, TYP_FARBEN, TYP_NAMEN, Viewer, Werkzeug, neueLage } from "./viewer";
+import { Lage, Schicht, TEIL_FARBEN, TYP_FARBEN, TYP_NAMEN, TeilLage, TeilTyp, Viewer, Werkzeug, neueLage } from "./viewer";
 import {
   Art, Basis, Einstellungsfenster, Katalog, KatalogEintrag, ObjektQuelle, Profilstand, anzeigeWert, katalog, orcaText, passende, schema,
 } from "./einstellungen";
@@ -36,7 +36,30 @@ interface PlattenObjekt extends ModellInfo {
   lage: Lage;
   /** Eigene Orca-Einstellungen nur für dieses Objekt. */
   einstellungen: Record<string, unknown>;
+  teile: Teil[];
 }
+
+/** Modifier, negativer Körper, Stützen-Blocker/-Erzwinger oder weiteres Teil eines Objekts. */
+interface Teil {
+  /** Eindeutige Nummer in der Oberfläche. */
+  uid: number;
+  /** Netz im Rust-Teil. */
+  id: number;
+  name: string;
+  typ: TeilTyp;
+  groesse: [number, number, number];
+  lage: TeilLage;
+  einstellungen: Record<string, unknown>;
+}
+
+const TEIL_NAMEN: Record<TeilTyp, string> = {
+  normal_part: "Teil",
+  modifier_part: "Modifier",
+  negative_part: "Negativer Körper",
+  support_blocker: "Stützen-Blocker",
+  support_enforcer: "Stützen-Erzwinger",
+};
+let naechsteTeilNr = 1;
 
 interface GcodeInfo {
   druckzeit: string | null;
@@ -70,6 +93,7 @@ let fenster: Einstellungsfenster | null = null;
 let engine: EngineStatus | null = null;
 let objekte: PlattenObjekt[] = [];
 let auswahl: number | null = null;
+let auswahlTeil: number | null = null;
 let ergebnis: SliceAntwort | null = null;
 let schichten: Schicht[] = [];
 let beschaeftigt = false;
@@ -390,25 +414,55 @@ function zeigeModelle(): void {
     const n = Object.keys(o.einstellungen).length;
     const klein = `${zahl(g[0], 0)}×${zahl(g[1], 0)}×${zahl(g[2], 0)}`;
     const marke = n ? `<em class="obz" title="${n} eigene Einstellung${n === 1 ? "" : "en"}">${n}</em>` : "";
-    const t = kachel(`${ICON_MODELL}<b>${esc(o.name)}</b>${marke}<small>${klein}</small>`, o.id === auswahl, () => waehle(o.id), n ? "chg" : "");
-    const gz = document.createElement("button");
-    gz.type = "button";
-    gz.className = "gear";
-    gz.title = "Einstellungen nur für dieses Objekt";
-    gz.innerHTML = ICON_ZAHNRAD;
-    gz.addEventListener("click", (e) => {
+    const t = kachel(`${ICON_MODELL}<b>${esc(o.name)}</b>${marke}<small>${klein}</small>`, o.id === auswahl && auswahlTeil === null, () => waehle(o.id), n ? "chg" : "");
+    if (o.id === auswahl) {
+      const plus = knopf("gear", "Teil hinzufügen: Modifier, negativer Körper, Stützen-Blocker …", ICON_PLUS, (e) => {
+        e.stopPropagation();
+        teilMenue.oeffne(o, e.currentTarget as HTMLElement);
+      });
+      t.append(plus);
+    }
+    t.append(knopf("gear", "Einstellungen nur für dieses Objekt", ICON_ZAHNRAD, (e) => {
       e.stopPropagation();
       waehle(o.id);
       oeffneObjektEinstellungen(o);
-    });
-    t.append(gz);
+    }));
     box.append(t);
+    for (const teil of o.teile) {
+      const tn = Object.keys(teil.einstellungen).length;
+      const tg = [0, 1, 2].map((i) => teil.groesse[i] * Math.abs(teil.lage.s[i]));
+      const farbe = `<i class="tfarbe" style="background:${TEIL_FARBEN[teil.typ]}"></i>`;
+      const tk = kachel(
+        `${farbe}<b title="${esc(TEIL_NAMEN[teil.typ])}">${esc(teil.name)}</b>${tn ? `<em class="obz">${tn}</em>` : ""}<small>${zahl(tg[0], 0)}×${zahl(tg[1], 0)}×${zahl(tg[2], 0)}</small>`,
+        o.id === auswahl && auswahlTeil === teil.uid,
+        () => waehle(o.id, teil.uid),
+        "teil" + (tn ? " chg" : ""),
+      );
+      if (teil.typ === "modifier_part" || teil.typ === "normal_part") {
+        tk.append(knopf("gear", "Einstellungen für diesen Bereich", ICON_ZAHNRAD, (e) => {
+          e.stopPropagation();
+          waehle(o.id, teil.uid);
+          oeffneTeilEinstellungen(o, teil);
+        }));
+      }
+      box.append(tk);
+    }
   }
   box.append(kachel(`${ICON_PLUS}<b>Modell hinzufügen …</b>`, false, waehleDateien, "add"));
   $("k2n").textContent = objekte.length > 1 ? `${objekte.length} Modelle` : "";
   $("k2t").textContent = objekte.length === 1 ? objekte[0].name : "Modell";
   $("k2").classList.toggle("done", objekte.length > 0);
   $("leer").hidden = objekte.length > 0;
+}
+
+function knopf(klasse: string, titel: string, icon: string, klick: (e: MouseEvent) => void): HTMLButtonElement {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = klasse;
+  b.title = titel;
+  b.innerHTML = icon;
+  b.addEventListener("click", klick);
+  return b;
 }
 
 /** Größe des Modells in mm entlang seiner eigenen Achsen (wie Orcas Feld „Größe“). */
@@ -441,6 +495,134 @@ function oeffneObjektEinstellungen(o: PlattenObjekt): void {
       },
     ),
   );
+}
+
+function oeffneTeilEinstellungen(o: PlattenObjekt, t: Teil): void {
+  if (!stand || !fenster) return;
+  const st = stand;
+  let gemerkt = false;
+  let timer = 0;
+  fenster.oeffneQuelle(
+    new ObjektQuelle(
+      st,
+      () => `${t.name} (${o.name})`,
+      () => t.einstellungen,
+      (vorher) => {
+        if (!gemerkt) {
+          const jetzt = t.einstellungen;
+          t.einstellungen = vorher;
+          merke();
+          t.einstellungen = jetzt;
+          gemerkt = true;
+        }
+        clearTimeout(timer);
+        timer = window.setTimeout(() => (gemerkt = false), 1500);
+        zeigeModelle();
+        verwerfeErgebnis();
+      },
+      (k) => (k in o.einstellungen ? o.einstellungen[k] : st.wert(k)),
+      TEIL_NAMEN[t.typ],
+    ),
+  );
+}
+
+// ------------------------------------------------------------------ Teile
+
+const ICON_KOERPER: Record<string, string> = {
+  wuerfel: `<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M10 2.5 17 6v8l-7 3.5L3 14V6z"/><path d="M3 6l7 3.5L17 6M10 9.5v8"/></svg>`,
+  zylinder: `<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5"><ellipse cx="10" cy="5" rx="6" ry="2.5"/><path d="M4 5v10c0 1.4 2.7 2.5 6 2.5s6-1.1 6-2.5V5"/></svg>`,
+  kugel: `<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="10" cy="10" r="7"/><ellipse cx="10" cy="10" rx="7" ry="2.6"/></svg>`,
+  datei: `<svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M5 2.5h6.5L15 6v11.5H5z"/><path d="M11.5 2.5V6H15"/></svg>`,
+};
+
+/** Kleines Menü wie Orcas Rechtsklick „Teil/Modifier/Negativen Körper hinzufügen“. */
+class TeilMenue {
+  private el = document.createElement("div");
+  private objekt: PlattenObjekt | null = null;
+
+  constructor() {
+    this.el.className = "tmenu";
+    this.el.hidden = true;
+    this.el.setAttribute("role", "menu");
+    document.body.append(this.el);
+    document.addEventListener("click", (e) => {
+      if (!this.el.hidden && !this.el.contains(e.target as Node)) this.schliessen();
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") this.schliessen();
+    });
+  }
+
+  oeffne(o: PlattenObjekt, anker: HTMLElement): void {
+    this.objekt = o;
+    const typen: TeilTyp[] = ["modifier_part", "negative_part", "support_blocker", "support_enforcer", "normal_part"];
+    const formen: [string, string][] = [["wuerfel", "Würfel"], ["zylinder", "Zylinder"], ["kugel", "Kugel"], ["datei", "Aus Datei …"]];
+    this.el.innerHTML =
+      `<div class="tmh">Zu „${esc(o.name)}“ hinzufügen</div>` +
+      typen
+        .map(
+          (t) =>
+            `<div class="tmr"><span><i class="tfarbe" style="background:${TEIL_FARBEN[t]}"></i>${TEIL_NAMEN[t]}</span>` +
+            formen.map(([f, n]) => `<button type="button" data-t="${t}" data-f="${f}" title="${TEIL_NAMEN[t]}: ${n}">${ICON_KOERPER[f]}</button>`).join("") +
+            `</div>`,
+        )
+        .join("");
+    for (const b of this.el.querySelectorAll<HTMLButtonElement>("button")) {
+      b.addEventListener("click", () => {
+        const obj = this.objekt;
+        this.schliessen();
+        if (obj) fuegeTeilHinzu(obj, b.dataset.t as TeilTyp, b.dataset.f!);
+      });
+    }
+    const r = anker.getBoundingClientRect();
+    this.el.style.left = `${Math.round(r.right + 8)}px`;
+    this.el.style.top = `${Math.round(Math.max(8, Math.min(r.top - 10, window.innerHeight - 260)))}px`;
+    this.el.hidden = false;
+  }
+
+  schliessen(): void {
+    this.el.hidden = true;
+    this.objekt = null;
+  }
+}
+const teilMenue = new TeilMenue();
+
+async function fuegeTeilHinzu(o: PlattenObjekt, typ: TeilTyp, form: string): Promise<void> {
+  if (beschaeftigt) return;
+  let info: ModellInfo;
+  try {
+    if (form === "datei") {
+      const datei = await open({ multiple: false, filters: [{ name: "3D-Modelle", extensions: ["stl", "3mf", "STL", "3MF"] }] });
+      if (!datei || Array.isArray(datei)) return;
+      info = await invoke<ModellInfo>("modell_laden", { pfad: datei });
+    } else {
+      // Etwa halb so groß wie das Objekt, mindestens 5 mm (wie Orca: Form passend zum Objekt).
+      const g = groesse(o);
+      const mass = Math.max(5, Math.round(Math.min(...g) * 0.5));
+      const name = { wuerfel: "Würfel", zylinder: "Zylinder", kugel: "Kugel" }[form] ?? form;
+      info = await invoke<ModellInfo>("grundkoerper", { art: form, groesse: mass, name: `${TEIL_NAMEN[typ]} ${name}` });
+    }
+  } catch (e) {
+    status(`Teil konnte nicht angelegt werden: ${e}`);
+    return;
+  }
+  merke();
+  const teil: Teil = {
+    uid: naechsteTeilNr++,
+    id: info.id,
+    name: info.name,
+    typ,
+    groesse: info.groesse,
+    // In der Mitte des Objekts; Stützen-Blocker/-Erzwinger und negative Körper unten am Objekt beginnen lassen.
+    lage: { x: 0, y: 0, z: 0, q: [0, 0, 0, 1], s: [1, 1, 1] },
+    einstellungen: {},
+  };
+  o.teile.push(teil);
+  viewer.fuegeTeilHinzu(o.id, teil.uid, await geometrie(info.id), typ, teil.lage);
+  o.lage = viewer.lage(o.id) ?? o.lage;
+  waehle(o.id, teil.uid);
+  if (!werkzeug) setzeWerkzeug("verschieben");
+  nachAenderung();
 }
 
 async function waehleDateien(): Promise<void> {
@@ -494,9 +676,11 @@ async function geometrie(id: number): Promise<Float32Array> {
 async function setzeAufPlatte(info: ModellInfo, vorlage?: PlattenObjekt): Promise<void> {
   const daten = await geometrie(info.id);
   const lage: Lage = vorlage ? structuredClone(vorlage.lage) : neueLage();
-  const obj: PlattenObjekt = { ...info, lage, einstellungen: vorlage ? structuredClone(vorlage.einstellungen) : {} };
+  const teile: Teil[] = vorlage ? structuredClone(vorlage.teile).map((t) => ({ ...t, uid: naechsteTeilNr++ })) : [];
+  const obj: PlattenObjekt = { ...info, lage, einstellungen: vorlage ? structuredClone(vorlage.einstellungen) : {}, teile };
   objekte.push(obj);
   viewer.fuegeModellHinzu(info.id, daten, lage);
+  for (const t of teile) viewer.fuegeTeilHinzu(info.id, t.uid, await geometrie(t.id), t.typ, t.lage);
   obj.lage = viewer.lage(info.id) ?? lage;
   freiePosition(obj);
   waehle(info.id);
@@ -589,17 +773,28 @@ function pruefePlatte(): boolean {
   return schlecht.size === 0;
 }
 
-function waehle(id: number | null): void {
+function waehle(id: number | null, teil: number | null = null): void {
   auswahl = id;
-  viewer.waehle(id);
+  auswahlTeil = id === null ? null : teil;
+  viewer.waehle(id, auswahlTeil);
   zeigeAuswahl();
   zeigeModelle();
   // Ein offenes Objektfenster folgt der Auswahl.
   if (fenster?.zeigt((q) => q instanceof ObjektQuelle)) {
     const o = objekte.find((x) => x.id === id);
-    if (o) oeffneObjektEinstellungen(o);
+    const t = o?.teile.find((x) => x.uid === auswahlTeil);
+    if (o && t && (t.typ === "modifier_part" || t.typ === "normal_part")) oeffneTeilEinstellungen(o, t);
+    else if (o && !t) oeffneObjektEinstellungen(o);
     else fenster.schliessen();
   }
+}
+
+/** Was das Lagefenster und die Werkzeuge gerade bearbeiten: das Objekt oder ein Teil davon. */
+function ziel(): { o: PlattenObjekt; t: Teil | null; lage: Lage | TeilLage; groesse: [number, number, number]; name: string } | null {
+  const o = objekte.find((x) => x.id === auswahl);
+  if (!o) return null;
+  const t = o.teile.find((x) => x.uid === auswahlTeil) ?? null;
+  return t ? { o, t, lage: t.lage, groesse: t.groesse, name: `${t.name} · ${TEIL_NAMEN[t.typ]}` } : { o, t, lage: o.lage, groesse: o.groesse, name: o.name };
 }
 
 /** Drehung als Winkel um X, Y, Z (Grad, Reihenfolge XYZ). */
@@ -615,29 +810,34 @@ function winkel(l: Lage): [number, number, number] {
 let gleichmaessig = true;
 
 function zeigeAuswahl(): void {
-  const o = objekte.find((x) => x.id === auswahl);
+  const z = ziel();
+  const o = z?.o;
   $("epop").hidden = !o || modus !== "vorbereiten";
   for (const b of ["bRotL", "bRotR", "bDup", "bDel"]) $<HTMLButtonElement>(b).disabled = !o;
   $<HTMLButtonElement>("bArr").disabled = !objekte.length;
   $<HTMLButtonElement>("bUndo").disabled = !rueck.length;
   $<HTMLButtonElement>("bRedo").disabled = !vor.length;
-  if (!o) return;
-  $("eName").textContent = o.name;
+  if (!z) return;
+  $("eName").textContent = z.name;
   const setze = (id: string, v: number | string) => {
     const el = $<HTMLInputElement>(id);
     if (document.activeElement !== el) el.value = typeof v === "number" ? String(Math.round(v * 100) / 100) : v;
   };
-  setze("eX", o.lage.x);
-  setze("eY", o.lage.y);
-  const w = winkel(o.lage);
+  setze("eX", z.lage.x);
+  setze("eY", z.lage.y);
+  // Teile: Lage relativ zur Objektmitte, auch in der Höhe.
+  $("eZl").hidden = !z.t;
+  if (z.t) setze("eZ", z.t.lage.z);
+  $("ePosT").textContent = z.t ? "Versatz" : "Position";
+  const w = winkel(z.lage);
   setze("eRx", w[0]);
   setze("eRy", w[1]);
   setze("eRz", w[2]);
-  const g = groesse(o);
+  const g = [0, 1, 2].map((i) => z.groesse[i] * Math.abs(z.lage.s[i]));
   setze("eSx", g[0]);
   setze("eSy", g[1]);
   setze("eSz", g[2]);
-  const s = o.lage.s.map(Math.abs);
+  const s = z.lage.s.map(Math.abs);
   setze("eS", Math.abs(s[0] - s[1]) < 1e-6 && Math.abs(s[0] - s[2]) < 1e-6 ? s[0] * 100 : "");
   $("eLock").setAttribute("aria-pressed", String(gleichmaessig));
   pruefePlatte();
@@ -650,28 +850,40 @@ function nachAenderung(): void {
   verwerfeErgebnis();
 }
 
-/** Ändert die Lage des ausgewählten Modells (mit Schritt für „Rückgängig“). */
-function aendereAuswahl(f: (o: PlattenObjekt) => void): void {
-  const o = objekte.find((x) => x.id === auswahl);
-  if (!o || beschaeftigt) return;
+/** Ändert die Lage des ausgewählten Objekts oder Teils (mit Schritt für „Rückgängig“). */
+function aendereAuswahl(f: (l: Lage | TeilLage, groesse: [number, number, number]) => void): void {
+  const z = ziel();
+  if (!z || beschaeftigt) return;
   merke();
-  f(o);
-  o.lage = viewer.setzeLage(o.id, o.lage) ?? o.lage;
+  f(z.lage, z.groesse);
+  if (z.t) viewer.setzeTeilLage(z.t.uid, z.t.lage);
+  else z.o.lage = viewer.setzeLage(z.o.id, z.o.lage) ?? z.o.lage;
+  z.o.lage = viewer.lage(z.o.id) ?? z.o.lage;
   nachAenderung();
 }
 
-/** Dreht um eine Achse des Druckers. */
+/** Dreht um eine Achse des Druckers (bei Teilen: des Objekts). */
 function dreheUm(achse: "x" | "y" | "z", grad: number): void {
-  aendereAuswahl((o) => {
+  aendereAuswahl((l) => {
     const v = new THREE.Vector3(achse === "x" ? 1 : 0, achse === "y" ? 1 : 0, achse === "z" ? 1 : 0);
-    const q = new THREE.Quaternion(...o.lage.q).premultiply(new THREE.Quaternion().setFromAxisAngle(v, THREE.MathUtils.degToRad(grad)));
-    o.lage.q = [q.x, q.y, q.z, q.w];
+    const q = new THREE.Quaternion(...l.q).premultiply(new THREE.Quaternion().setFromAxisAngle(v, THREE.MathUtils.degToRad(grad)));
+    l.q = [q.x, q.y, q.z, q.w];
   });
 }
 
 function entferneAuswahl(): void {
   const o = objekte.find((x) => x.id === auswahl);
   if (!o || beschaeftigt) return;
+  const t = o.teile.find((x) => x.uid === auswahlTeil);
+  if (t) {
+    merke();
+    o.teile = o.teile.filter((x) => x !== t);
+    viewer.entferneTeil(t.uid);
+    o.lage = viewer.lage(o.id) ?? o.lage;
+    waehle(o.id);
+    nachAenderung();
+    return;
+  }
   merke();
   objekte = objekte.filter((x) => x !== o);
   viewer.entferneModell(o.id);
@@ -709,10 +921,18 @@ async function stelleHer(z: PlattenObjekt[]): Promise<void> {
   const vorhanden = new Set(objekte.map((o) => o.id));
   for (const o of z) {
     if (!vorhanden.has(o.id)) viewer.fuegeModellHinzu(o.id, await geometrie(o.id), o.lage);
-    else viewer.setzeLage(o.id, o.lage);
+    const soll = new Set(o.teile.map((t) => t.uid));
+    const da = new Set(viewer.teileVon(o.id));
+    for (const uid of da) if (!soll.has(uid)) viewer.entferneTeil(uid);
+    for (const t of o.teile) {
+      if (!da.has(t.uid)) viewer.fuegeTeilHinzu(o.id, t.uid, await geometrie(t.id), t.typ, t.lage);
+      else viewer.setzeTeilLage(t.uid, t.lage);
+    }
+    viewer.setzeLage(o.id, o.lage);
   }
   objekte = z;
-  waehle(auswahl !== null && ids.has(auswahl) ? auswahl : null);
+  const o = objekte.find((x) => x.id === auswahl);
+  waehle(o ? o.id : null, o?.teile.some((t) => t.uid === auswahlTeil) ? auswahlTeil : null);
   nachAenderung();
   fenster?.aktualisiere();
 }
@@ -745,7 +965,11 @@ function setzeWerkzeug(w: Werkzeug): void {
   else if ($("status").textContent?.startsWith("Auf Fläche")) status("", "info");
 }
 
-viewer.onAuswahl = (id) => waehle(id);
+viewer.onAuswahl = (id, teil) => waehle(id, teil);
+viewer.onTeilLage = (id, uid, lage) => {
+  const t = objekte.find((q) => q.id === id)?.teile.find((x) => x.uid === uid);
+  if (t) t.lage = lage;
+};
 viewer.onLageStart = () => merke();
 viewer.onLage = (id, lage) => {
   const o = objekte.find((q) => q.id === id);
@@ -760,20 +984,20 @@ viewer.onLageEnde = () => {
 
 const zahlAus = (el: HTMLInputElement) => parseFloat(el.value.replace(",", "."));
 
-for (const [id, feld] of [["eX", "x"], ["eY", "y"]] as const) {
+for (const [id, feld] of [["eX", "x"], ["eY", "y"], ["eZ", "z"]] as const) {
   $<HTMLInputElement>(id).addEventListener("change", (e) => {
     const v = zahlAus(e.target as HTMLInputElement);
-    if (Number.isFinite(v)) aendereAuswahl((o) => (o.lage[feld] = v));
+    if (Number.isFinite(v)) aendereAuswahl((l) => ((l as TeilLage)[feld] = v));
   });
 }
 for (const id of ["eRx", "eRy", "eRz"]) {
   $<HTMLInputElement>(id).addEventListener("change", () => {
     const w = ["eRx", "eRy", "eRz"].map((i) => zahlAus($<HTMLInputElement>(i)));
     if (!w.every(Number.isFinite)) return;
-    aendereAuswahl((o) => {
+    aendereAuswahl((l) => {
       const [a, b, c] = w.map((g) => THREE.MathUtils.degToRad(g));
       const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(a, b, c, "XYZ"));
-      o.lage.q = [q.x, q.y, q.z, q.w];
+      l.q = [q.x, q.y, q.z, q.w];
     });
   });
 }
@@ -781,26 +1005,31 @@ for (const id of ["eRx", "eRy", "eRz"]) {
   $<HTMLInputElement>(id).addEventListener("change", (e) => {
     const v = zahlAus(e.target as HTMLInputElement);
     if (!Number.isFinite(v) || v <= 0) return;
-    aendereAuswahl((o) => {
-      const alt = o.groesse[i] * Math.abs(o.lage.s[i]);
+    aendereAuswahl((l, g) => {
+      const alt = g[i] * Math.abs(l.s[i]);
       if (!alt) return;
       const f = v / alt;
-      o.lage.s = o.lage.s.map((s, k) => (gleichmaessig || k === i ? s * f : s)) as Lage["s"];
+      l.s = l.s.map((s, k) => (gleichmaessig || k === i ? s * f : s)) as Lage["s"];
     });
   });
 });
 $<HTMLInputElement>("eS").addEventListener("change", (e) => {
   const v = zahlAus(e.target as HTMLInputElement);
-  if (Number.isFinite(v) && v > 0) aendereAuswahl((o) => (o.lage.s = o.lage.s.map((s) => (s < 0 ? -1 : 1) * (v / 100)) as Lage["s"]));
+  if (Number.isFinite(v) && v > 0) aendereAuswahl((l) => (l.s = l.s.map((s) => (s < 0 ? -1 : 1) * (v / 100)) as Lage["s"]));
 });
 $("eLock").addEventListener("click", () => {
   gleichmaessig = !gleichmaessig;
   zeigeAuswahl();
 });
 for (const [id, i] of [["eMx", 0], ["eMy", 1], ["eMz", 2]] as const) {
-  $(id).addEventListener("click", () => aendereAuswahl((o) => (o.lage.s[i] = -o.lage.s[i])));
+  $(id).addEventListener("click", () => aendereAuswahl((l) => (l.s[i] = -l.s[i])));
 }
-$("eReset").addEventListener("click", () => aendereAuswahl((o) => (o.lage = neueLage(o.lage.x, o.lage.y))));
+$("eReset").addEventListener("click", () =>
+  aendereAuswahl((l) => {
+    l.q = [0, 0, 0, 1];
+    l.s = [1, 1, 1];
+  }),
+);
 
 $("bAdd").addEventListener("click", waehleDateien);
 $("bMov").addEventListener("click", () => setzeWerkzeug("verschieben"));
@@ -897,6 +1126,12 @@ async function slicen(): Promise<void> {
         id: o.id,
         platzierung: { x: o.lage.x, y: o.lage.y, matrix: viewer.matrix3mf(o.id) },
         einstellungen: Object.fromEntries(Object.entries(o.einstellungen).map(([k, v]) => [k, orcaText(v)])),
+        teile: o.teile.map((t) => ({
+          id: t.id,
+          typ: t.typ,
+          matrix: viewer.teilMatrix3mf(t.uid),
+          einstellungen: Object.fromEntries(Object.entries(t.einstellungen).map(([k, v]) => [k, orcaText(v)])),
+        })),
       })),
       profil: p.pfad,
     });
@@ -1075,7 +1310,27 @@ async function start(): Promise<void> {
   if (startDateien.length && (await invoke<boolean>("test_autoslice"))) await slicen();
   const testFenster = await invoke<string | null>("test_fenster");
   if (testFenster === "drucker") druckerWahl.oeffne();
-  else if (testFenster?.startsWith("objekt")) {
+  else if (testFenster?.startsWith("teile")) {
+    // Testschalter: Modifier (100 % Füllung) und negativer Zylinder am ersten Objekt.
+    setTimeout(async () => {
+      const o = objekte[0];
+      if (!o) return;
+      await fuegeTeilHinzu(o, "modifier_part", "wuerfel");
+      const m = o.teile[0];
+      m.einstellungen.sparse_infill_density = "100%";
+      m.lage.z = 5;
+      viewer.setzeTeilLage(m.uid, m.lage);
+      await fuegeTeilHinzu(o, "negative_part", "zylinder");
+      await fuegeTeilHinzu(o, "support_blocker", "kugel");
+      const k = o.teile[2];
+      k.lage.x = 12;
+      viewer.setzeTeilLage(k.uid, k.lage);
+      waehle(o.id, m.uid);
+      if (testFenster === "teile-slicen") slicen();
+      else if (testFenster === "teile-menue") teilMenue.oeffne(o, document.querySelector<HTMLElement>("#modelle .tile")!);
+      else oeffneTeilEinstellungen(o, m);
+    }, 1500);
+  } else if (testFenster?.startsWith("objekt")) {
     // Testschalter: erstes Objekt mit eigener Einstellung, gedreht, Objektfenster bzw. Griff offen.
     setTimeout(() => {
       const o = objekte[0];

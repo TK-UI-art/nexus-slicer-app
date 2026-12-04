@@ -362,6 +362,74 @@ pub fn parse_3mf(bytes: &[u8]) -> Result<Mesh, MeshError> {
     Ok(mesh)
 }
 
+// ---------------------------------------------------------------- Grundkörper
+
+/// Einfache Körper für Modifier, negative Körper und Stützen-Blocker (wie Orcas „Form hinzufügen“).
+/// Alle sind wie geladene Modelle normiert: Mitte in X/Y, Boden bei Z = 0, Dreiecke außen gegen den Uhrzeigersinn.
+pub fn grundkoerper(art: &str, groesse: f32) -> Option<Mesh> {
+    let g = groesse.max(0.1);
+    let mut m = match art {
+        "wuerfel" => {
+            let h = g / 2.0;
+            let vertices = (0..8)
+                .map(|i| [if i & 1 == 0 { -h } else { h }, if i & 2 == 0 { -h } else { h }, if i & 4 == 0 { -h } else { h }])
+                .collect();
+            let triangles = vec![
+                [0, 2, 3], [0, 3, 1], [4, 5, 7], [4, 7, 6], [0, 1, 5], [0, 5, 4],
+                [2, 6, 7], [2, 7, 3], [0, 4, 6], [0, 6, 2], [1, 3, 7], [1, 7, 5],
+            ];
+            Mesh { vertices, triangles }
+        }
+        "zylinder" => {
+            let n = 64u32;
+            let r = g / 2.0;
+            let mut vertices = vec![[0.0, 0.0, 0.0], [0.0, 0.0, g]];
+            for i in 0..n {
+                let w = i as f32 / n as f32 * std::f32::consts::TAU;
+                vertices.push([r * w.cos(), r * w.sin(), 0.0]);
+                vertices.push([r * w.cos(), r * w.sin(), g]);
+            }
+            let mut triangles = Vec::new();
+            for i in 0..n {
+                let (a0, a1) = (2 + 2 * i, 3 + 2 * i);
+                let (b0, b1) = (2 + 2 * ((i + 1) % n), 3 + 2 * ((i + 1) % n));
+                triangles.extend([[0, b0, a0], [1, a1, b1], [a0, b0, b1], [a0, b1, a1]]);
+            }
+            Mesh { vertices, triangles }
+        }
+        "kugel" => {
+            let (ns, nr) = (48u32, 24u32);
+            let r = g / 2.0;
+            let mut vertices = vec![[0.0, 0.0, -r]];
+            for j in 1..nr {
+                let t = std::f32::consts::PI * j as f32 / nr as f32;
+                for i in 0..ns {
+                    let w = i as f32 / ns as f32 * std::f32::consts::TAU;
+                    vertices.push([r * t.sin() * w.cos(), r * t.sin() * w.sin(), -r * t.cos()]);
+                }
+            }
+            vertices.push([0.0, 0.0, r]);
+            let top = vertices.len() as u32 - 1;
+            let idx = |j: u32, i: u32| 1 + (j - 1) * ns + (i % ns);
+            let mut triangles = Vec::new();
+            for i in 0..ns {
+                triangles.push([0, idx(1, i + 1), idx(1, i)]);
+                triangles.push([top, idx(nr - 1, i), idx(nr - 1, i + 1)]);
+            }
+            for j in 1..nr - 1 {
+                for i in 0..ns {
+                    let (a, b, c, d) = (idx(j, i), idx(j, i + 1), idx(j + 1, i), idx(j + 1, i + 1));
+                    triangles.extend([[a, b, d], [a, d, c]]);
+                }
+            }
+            Mesh { vertices, triangles }
+        }
+        _ => return None,
+    };
+    m.normalize();
+    Some(m)
+}
+
 // ---------------------------------------------------------------- Platte
 
 /// Lage eines Modells auf der Platte. Position = Mitte des Modells in Plattenkoordinaten.
@@ -407,7 +475,21 @@ pub struct PlateItem<'a> {
     pub mesh: &'a Mesh,
     pub placement: Placement,
     pub settings: &'a BTreeMap<String, String>,
+    /// Weitere Teile des Objekts (Modifier, negative Körper, Stützen-Blocker …).
+    pub parts: Vec<PlatePart<'a>>,
 }
+
+/// Teil eines Objekts. `matrix` ist die Lage relativ zum Hauptnetz des Objekts (3MF-Komponente).
+pub struct PlatePart<'a> {
+    pub name: &'a str,
+    pub mesh: &'a Mesh,
+    /// Orca-Teiltyp: normal_part, modifier_part, negative_part, support_blocker, support_enforcer.
+    pub subtype: &'a str,
+    pub matrix: Matrix,
+    pub settings: &'a BTreeMap<String, String>,
+}
+
+pub const PART_TYPES: [&str; 5] = ["normal_part", "modifier_part", "negative_part", "support_blocker", "support_enforcer"];
 
 /// Schreibt die Platte als 3MF. Jedes Modell wird ein eigenes Objekt mit seiner Lage.
 /// Eigene Einstellungen je Objekt landen wie bei Orca in `Metadata/model_settings.config`;
@@ -417,10 +499,9 @@ pub fn write_plate_3mf(path: &Path, items: &[PlateItem]) -> Result<(), MeshError
     model.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     model.push_str("<model unit=\"millimeter\" xml:lang=\"de-DE\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">\n");
     model.push_str(" <metadata name=\"Application\">Nexus Slicer</metadata>\n <resources>\n");
-    for (i, it) in items.iter().enumerate() {
-        let (name, mesh) = (it.name, it.mesh);
-        let esc = quick_xml::escape::escape(name);
-        model.push_str(&format!("  <object id=\"{}\" name=\"{}\" type=\"model\">\n   <mesh>\n    <vertices>\n", i + 1, esc));
+    let attr = |v: &str| quick_xml::escape::escape(v).replace('"', "&quot;");
+    let mesh_object = |model: &mut String, id: usize, name: &str, mesh: &Mesh| {
+        model.push_str(&format!("  <object id=\"{id}\" name=\"{}\" type=\"model\">\n   <mesh>\n    <vertices>\n", attr(name)));
         for v in &mesh.vertices {
             model.push_str(&format!("     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>\n", v[0], v[1], v[2]));
         }
@@ -429,23 +510,55 @@ pub fn write_plate_3mf(path: &Path, items: &[PlateItem]) -> Result<(), MeshError
             model.push_str(&format!("     <triangle v1=\"{}\" v2=\"{}\" v3=\"{}\"/>\n", t[0], t[1], t[2]));
         }
         model.push_str("    </triangles>\n   </mesh>\n  </object>\n");
+    };
+    let metadata = |config: &mut String, einr: &str, settings: &BTreeMap<String, String>| {
+        for (k, v) in settings {
+            config.push_str(&format!("{einr}<metadata key=\"{}\" value=\"{}\"/>\n", attr(k), attr(v)));
+        }
+    };
+    let mut config = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
+    let mut build = String::new();
+    let mut next = 1usize;
+    for it in items {
+        let main = next;
+        next += 1;
+        mesh_object(&mut model, main, it.name, it.mesh);
+        let mut part_ids = Vec::new();
+        for p in &it.parts {
+            mesh_object(&mut model, next, p.name, p.mesh);
+            part_ids.push(next);
+            next += 1;
+        }
+        // Mit Teilen: Behälterobjekt aus Komponenten (Hauptnetz unverändert, Teile mit ihrer Lage).
+        let top = if it.parts.is_empty() {
+            main
+        } else {
+            let c = next;
+            next += 1;
+            model.push_str(&format!("  <object id=\"{c}\" name=\"{}\" type=\"model\">\n   <components>\n", attr(it.name)));
+            model.push_str(&format!("    <component objectid=\"{main}\"/>\n"));
+            for (p, id) in it.parts.iter().zip(&part_ids) {
+                model.push_str(&format!("    <component objectid=\"{id}\" transform=\"{}\"/>\n", p.matrix.to_3mf()));
+            }
+            model.push_str("   </components>\n  </object>\n");
+            c
+        };
+        build.push_str(&format!("  <item objectid=\"{top}\" transform=\"{}\"/>\n", it.placement.matrix().to_3mf()));
+        config.push_str(&format!("  <object id=\"{top}\">\n    <metadata key=\"name\" value=\"{}\"/>\n", attr(it.name)));
+        metadata(&mut config, "    ", it.settings);
+        config.push_str(&format!("    <part id=\"{main}\" subtype=\"normal_part\">\n      <metadata key=\"name\" value=\"{}\"/>\n    </part>\n", attr(it.name)));
+        for (p, id) in it.parts.iter().zip(&part_ids) {
+            let sub = if PART_TYPES.contains(&p.subtype) { p.subtype } else { "modifier_part" };
+            config.push_str(&format!("    <part id=\"{id}\" subtype=\"{sub}\">\n      <metadata key=\"name\" value=\"{}\"/>\n", attr(p.name)));
+            metadata(&mut config, "      ", p.settings);
+            config.push_str("    </part>\n");
+        }
+        config.push_str("  </object>\n");
     }
     model.push_str(" </resources>\n <build>\n");
-    for (i, it) in items.iter().enumerate() {
-        model.push_str(&format!("  <item objectid=\"{}\" transform=\"{}\"/>\n", i + 1, it.placement.matrix().to_3mf()));
-    }
-    let attr = |v: &str| quick_xml::escape::escape(v).replace('"', "&quot;");
-    let mut config = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
-    for (i, it) in items.iter().enumerate() {
-        let id = i + 1;
-        config.push_str(&format!("  <object id=\"{id}\">\n    <metadata key=\"name\" value=\"{}\"/>\n", attr(it.name)));
-        for (k, v) in it.settings {
-            config.push_str(&format!("    <metadata key=\"{}\" value=\"{}\"/>\n", attr(k), attr(v)));
-        }
-        config.push_str(&format!("    <part id=\"{id}\" subtype=\"normal_part\">\n      <metadata key=\"name\" value=\"{}\"/>\n    </part>\n  </object>\n", attr(it.name)));
-    }
-    config.push_str("</config>\n");
+    model.push_str(&build);
     model.push_str(" </build>\n</model>\n");
+    config.push_str("</config>\n");
 
     let file = fs::File::create(path)?;
     let mut zip = zip::ZipWriter::new(file);
@@ -542,8 +655,8 @@ mod tests {
         let leer = BTreeMap::new();
         let eigene = BTreeMap::from([("wall_loops".to_string(), "5".to_string()), ("sparse_infill_pattern".to_string(), "gyroid".to_string())]);
         let items = [
-            PlateItem { name: "Würfel <1>", mesh: &cube, placement: Placement::new(50.0, 60.0, 0.0, 1.0), settings: &leer },
-            PlateItem { name: "Würfel 2", mesh: &cube, placement: Placement::new(150.0, 150.0, 45.0, 0.5), settings: &eigene },
+            PlateItem { name: "Würfel <1>", mesh: &cube, placement: Placement::new(50.0, 60.0, 0.0, 1.0), settings: &leer, parts: vec![] },
+            PlateItem { name: "Würfel 2", mesh: &cube, placement: Placement::new(150.0, 150.0, 45.0, 0.5), settings: &eigene, parts: vec![] },
         ];
         write_plate_3mf(&path, &items).unwrap();
         let back = parse_3mf(&fs::read(&path).unwrap()).unwrap();
@@ -557,6 +670,60 @@ mod tests {
         zip.by_name("Metadata/model_settings.config").unwrap().read_to_string(&mut cfg).unwrap();
         assert!(cfg.contains(r#"<object id="2">"#) && cfg.contains(r#"<metadata key="wall_loops" value="5"/>"#), "{cfg}");
         assert!(cfg.contains(r#"value="Würfel &lt;1&gt;""#), "{cfg}");
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn grundkoerper_sind_geschlossen() {
+        for art in ["wuerfel", "zylinder", "kugel"] {
+            let m = grundkoerper(art, 20.0).unwrap();
+            let b = m.bounds().unwrap();
+            assert!(approx(b.min, [-10.0, -10.0, 0.0]) || art == "kugel" && (b.min[2]).abs() < 1e-4, "{art} {b:?}");
+            assert!((b.max[2] - 20.0).abs() < 1e-3, "{art} {b:?}");
+            // Geschlossen: jede Kante genau zweimal, gegenläufig.
+            let mut kanten = std::collections::HashMap::new();
+            for t in &m.triangles {
+                for k in 0..3 {
+                    *kanten.entry((t[k], t[(k + 1) % 3])).or_insert(0) += 1;
+                }
+            }
+            assert!(kanten.iter().all(|(&(a, b), &n)| n == 1 && kanten.get(&(b, a)) == Some(&1)), "{art} nicht geschlossen");
+            // Außen orientiert: Volumen positiv.
+            let vol: f32 = m.triangles.iter().map(|t| {
+                let (a, b, c) = (m.vertices[t[0] as usize], m.vertices[t[1] as usize], m.vertices[t[2] as usize]);
+                (a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0])) / 6.0
+            }).sum();
+            assert!(vol > 0.0, "{art} Volumen {vol}");
+        }
+        assert!(grundkoerper("pyramide", 1.0).is_none());
+    }
+
+    #[test]
+    fn teile_als_komponenten() {
+        let mut cube = parse_stl(cube_ascii().as_bytes()).unwrap();
+        cube.normalize();
+        let klotz = grundkoerper("wuerfel", 10.0).unwrap();
+        let leer = BTreeMap::new();
+        let dicht = BTreeMap::from([("sparse_infill_density".to_string(), "100%".to_string())]);
+        let mut verschoben = Matrix::IDENTITY;
+        verschoben.0[3] = [0.0, 0.0, 15.0];
+        let path = std::env::temp_dir().join(format!("nexus-teile-{}.3mf", std::process::id()));
+        let items = [PlateItem {
+            name: "Würfel",
+            mesh: &cube,
+            placement: Placement::new(50.0, 50.0, 0.0, 1.0),
+            settings: &leer,
+            parts: vec![PlatePart { name: "Modifier", mesh: &klotz, subtype: "modifier_part", matrix: verschoben, settings: &dicht }],
+        }];
+        write_plate_3mf(&path, &items).unwrap();
+        let back = parse_3mf(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(back.triangles.len(), 24);
+        assert!((back.bounds().unwrap().max[2] - 25.0).abs() < 1e-4, "Modifier (10 mm, um 15 mm angehoben) ragt bis 25 mm");
+        let mut zip = zip::ZipArchive::new(fs::File::open(&path).unwrap()).unwrap();
+        let mut cfg = String::new();
+        zip.by_name("Metadata/model_settings.config").unwrap().read_to_string(&mut cfg).unwrap();
+        assert!(cfg.contains(r#"<object id="3">"#), "{cfg}");
+        assert!(cfg.contains(r#"<part id="2" subtype="modifier_part">"#) && cfg.contains(r#"key="sparse_infill_density" value="100%""#), "{cfg}");
         fs::remove_file(&path).unwrap();
     }
 

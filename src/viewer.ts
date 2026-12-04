@@ -16,6 +16,26 @@ export interface Lage {
 
 export const neueLage = (x = 0, y = 0): Lage => ({ x, y, q: [0, 0, 0, 1], s: [1, 1, 1] });
 
+/** Orca-Teiltypen. */
+export type TeilTyp = "normal_part" | "modifier_part" | "negative_part" | "support_blocker" | "support_enforcer";
+
+/** Lage eines Teils relativ zur Mitte seines Objekts (Objektachsen, vor der Lage des Objekts). */
+export interface TeilLage {
+  x: number;
+  y: number;
+  z: number;
+  q: [number, number, number, number];
+  s: [number, number, number];
+}
+
+export const TEIL_FARBEN: Record<TeilTyp, string> = {
+  normal_part: "#b4b9c1",
+  modifier_part: "#f5c518",
+  negative_part: "#7a7a7a",
+  support_blocker: "#e8512f",
+  support_enforcer: "#2f8be8",
+};
+
 export type Werkzeug = "verschieben" | "drehen" | "skalieren" | "flaeche" | null;
 
 /** Farben je Linientyp (Index wie TYPE_NAMES im Rust-Teil). */
@@ -74,9 +94,14 @@ export class Viewer {
   private gizmo: TransformControls;
   private werkzeug: Werkzeug = null;
   private flaechenMarke: THREE.Mesh;
+  /** Teile (Modifier usw.) als Kinder ihres Objektnetzes, Schlüssel = eindeutige Teilnummer. */
+  private teile = new Map<number, { mesh: THREE.Mesh; hz: number; obj: number; typ: TeilTyp }>();
+  private ausgewaehltTeil: number | null = null;
 
-  /** Wird bei Auswahl (oder Abwahl mit null) aufgerufen. */
-  onAuswahl: (id: number | null) => void = () => {};
+  /** Wird bei Auswahl (oder Abwahl mit null) aufgerufen; `teil` = angeklicktes Teil. */
+  onAuswahl: (id: number | null, teil: number | null) => void = () => {};
+  /** Während ein Teil mit dem Griff bewegt wird. */
+  onTeilLage: (obj: number, teil: number, lage: TeilLage) => void = () => {};
   /** Eine Bearbeitung (Ziehen, Griff, Auf Fläche legen) beginnt – Zeitpunkt für „Rückgängig“. */
   onLageStart: (id: number) => void = () => {};
   /** Während der Bearbeitung: neue Lage eines Modells. */
@@ -117,7 +142,9 @@ export class Viewer {
       const id = this.ausgewaehlt;
       const o = id === null ? undefined : this.modelle.get(id);
       if (!o || id === null) return;
+      const t = this.ausgewaehltTeil === null ? undefined : this.teile.get(this.ausgewaehltTeil);
       this.aufsBett(o);
+      if (t && this.ausgewaehltTeil !== null) this.onTeilLage(id, this.ausgewaehltTeil, this.teilLageVon(t.mesh));
       this.onLage(id, this.lageVon(o));
     });
     this.scene.add(this.gizmo.getHelper());
@@ -239,7 +266,8 @@ export class Viewer {
   entferneModell(id: number): void {
     const o = this.modelle.get(id);
     if (!o) return;
-    if (this.gizmo.object === o.mesh) this.gizmo.detach();
+    if (this.gizmo.object === o.mesh || (this.gizmo.object && this.gizmo.object.parent === o.mesh)) this.gizmo.detach();
+    for (const [uid, t] of [...this.teile]) if (t.obj === id) this.entferneTeil(uid);
     this.scene.remove(o.mesh);
     o.mesh.geometry.dispose();
     (o.mesh.material as THREE.Material).dispose();
@@ -278,11 +306,108 @@ export class Viewer {
   /** Hebt oder senkt das Modell, bis sein tiefster Punkt auf dem Bett liegt. */
   private aufsBett(o: ModellObjekt): void {
     o.mesh.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(o.mesh, true);
+    const box = this.koerperBox(o);
     if (Number.isFinite(box.min.z)) {
       o.mesh.position.z -= box.min.z;
       o.mesh.updateMatrixWorld(true);
     }
+  }
+
+  /** Genaue Hülle aus Hauptnetz und normalen Teilen (Modifier, negative Körper usw. zählen nicht). */
+  private koerperBox(o: ModellObjekt): THREE.Box3 {
+    const box = new THREE.Box3();
+    const v = new THREE.Vector3();
+    const netze = [o.mesh, ...o.mesh.children.filter((c) => c instanceof THREE.Mesh && c.userData.typ === "normal_part")] as THREE.Mesh[];
+    for (const m of netze) {
+      m.updateMatrixWorld(true);
+      const pos = m.geometry.getAttribute("position");
+      for (let i = 0; i < pos.count; i++) box.expandByPoint(v.fromBufferAttribute(pos, i).applyMatrix4(m.matrixWorld));
+    }
+    return box;
+  }
+
+  // ------------------------------------------------------------ Teile
+
+  fuegeTeilHinzu(obj: number, uid: number, positionen: Float32Array, typ: TeilTyp, lage: TeilLage): void {
+    const o = this.modelle.get(obj);
+    if (!o) return;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(positionen, 3));
+    g.computeBoundingBox();
+    const hz = (g.boundingBox!.max.z + g.boundingBox!.min.z) / 2;
+    g.translate(0, 0, -hz);
+    g.computeVertexNormals();
+    const normal = typ === "normal_part";
+    const mat = new THREE.MeshStandardMaterial({
+      roughness: 0.7,
+      metalness: 0.05,
+      side: THREE.DoubleSide,
+      transparent: !normal,
+      opacity: normal ? 1 : 0.42,
+      depthWrite: normal,
+    });
+    const m = new THREE.Mesh(g, mat);
+    m.userData = { id: obj, teil: uid, typ };
+    m.renderOrder = normal ? 0 : 2;
+    o.mesh.add(m);
+    this.teile.set(uid, { mesh: m, hz, obj, typ });
+    this.setzeTeilLage(uid, lage);
+    this.faerbe(obj);
+  }
+
+  entferneTeil(uid: number): void {
+    const t = this.teile.get(uid);
+    if (!t) return;
+    if (this.gizmo.object === t.mesh) this.gizmo.detach();
+    t.mesh.parent?.remove(t.mesh);
+    t.mesh.geometry.dispose();
+    (t.mesh.material as THREE.Material).dispose();
+    this.teile.delete(uid);
+    if (this.ausgewaehltTeil === uid) this.ausgewaehltTeil = null;
+    const o = this.modelle.get(t.obj);
+    if (o) this.aufsBett(o);
+    this.render();
+  }
+
+  /** Teile eines Objekts, die die Ansicht kennt. */
+  teileVon(obj: number): number[] {
+    return [...this.teile].filter(([, t]) => t.obj === obj).map(([uid]) => uid);
+  }
+
+  setzeTeilLage(uid: number, l: TeilLage): void {
+    const t = this.teile.get(uid);
+    if (!t) return;
+    t.mesh.position.set(l.x, l.y, l.z);
+    t.mesh.quaternion.set(...l.q).normalize();
+    t.mesh.scale.set(...l.s);
+    const o = this.modelle.get(t.obj);
+    if (o) this.aufsBett(o);
+    this.render();
+  }
+
+  private teilLageVon(m: THREE.Mesh): TeilLage {
+    const r = (v: number) => Math.round(v * 1000) / 1000;
+    return {
+      x: r(m.position.x),
+      y: r(m.position.y),
+      z: r(m.position.z),
+      q: [m.quaternion.x, m.quaternion.y, m.quaternion.z, m.quaternion.w],
+      s: [m.scale.x, m.scale.y, m.scale.z],
+    };
+  }
+
+  /** Lage eines Teils als 3MF-Komponente relativ zum Hauptnetz, wie es der Rust-Teil kennt (Boden bei z = 0). */
+  teilMatrix3mf(uid: number): number[] | null {
+    const t = this.teile.get(uid);
+    const o = t && this.modelle.get(t.obj);
+    if (!t || !o) return null;
+    t.mesh.updateMatrix();
+    const k = new THREE.Matrix4()
+      .makeTranslation(0, 0, o.hz)
+      .multiply(t.mesh.matrix)
+      .multiply(new THREE.Matrix4().makeTranslation(0, 0, -t.hz));
+    const e = k.elements;
+    return [e[0], e[1], e[2], e[4], e[5], e[6], e[8], e[9], e[10], e[12], e[13], e[14]].map((v) => Math.round(v * 1e6) / 1e6);
   }
 
   /** Lage als 3MF-Matrix (Zeilenvektoren, 12 Werte) für das Netz, wie es der Rust-Teil kennt (Boden bei z = 0). */
@@ -295,16 +420,17 @@ export class Viewer {
     return [e[0], e[1], e[2], e[4], e[5], e[6], e[8], e[9], e[10], e[12], e[13], e[14]].map((v) => Math.round(v * 1e6) / 1e6);
   }
 
-  /** Grundriss (achsparallel) und Höhe eines Modells in Plattenkoordinaten. */
+  /** Grundriss (achsparallel) und Höhe eines Modells in Plattenkoordinaten (ohne Modifier usw.). */
   umriss(id: number): { min: THREE.Vector3; max: THREE.Vector3 } | null {
     const o = this.modelle.get(id);
     if (!o) return null;
-    const box = new THREE.Box3().setFromObject(o.mesh, true);
+    const box = this.koerperBox(o);
     return { min: box.min, max: box.max };
   }
 
-  waehle(id: number | null): void {
+  waehle(id: number | null, teil: number | null = null): void {
     this.ausgewaehlt = id;
+    this.ausgewaehltTeil = id === null ? null : teil;
     for (const [mid] of this.modelle) this.faerbe(mid);
     this.aktualisiereGizmo();
     this.render();
@@ -327,11 +453,12 @@ export class Viewer {
       this.gizmo.detach();
       return;
     }
+    const t = this.ausgewaehltTeil === null ? undefined : this.teile.get(this.ausgewaehltTeil);
     this.gizmo.setMode(w === "verschieben" ? "translate" : w === "drehen" ? "rotate" : "scale");
     // Drehen um die Achsen des Druckers, Skalieren entlang der Achsen des Modells.
     this.gizmo.setSpace(w === "skalieren" ? "local" : "world");
-    this.gizmo.showZ = w !== "verschieben";
-    this.gizmo.attach(o.mesh);
+    this.gizmo.showZ = w !== "verschieben" || !!t;
+    this.gizmo.attach(t ? t.mesh : o.mesh);
   }
 
   /** Dreht das Modell so, dass die Fläche mit der Normalen `n` (Weltkoordinaten) unten liegt. */
@@ -404,10 +531,27 @@ export class Viewer {
     if (!o) return;
     const mat = o.mesh.material as THREE.MeshStandardMaterial;
     const dunkel = cssFarbe("--card", "#f4f4f4").getHSL({ h: 0, s: 0, l: 0 }).l < 0.5;
+    const gewaehlt = id === this.ausgewaehlt && this.ausgewaehltTeil === null;
+    const grau = dunkel ? "#9aa0a8" : "#b4b9c1";
     if (this.ungueltig.has(id)) mat.color.set("#d63a2f");
-    else if (id === this.ausgewaehlt) mat.color.set("#69e84a");
-    else mat.color.set(dunkel ? "#9aa0a8" : "#b4b9c1");
-    mat.emissive.set(id === this.ausgewaehlt ? "#1d4a12" : "#000000");
+    else if (gewaehlt) mat.color.set("#69e84a");
+    else if (id === this.ausgewaehlt) mat.color.set(new THREE.Color(grau).lerp(new THREE.Color("#69e84a"), 0.35));
+    else mat.color.set(grau);
+    mat.emissive.set(gewaehlt ? "#1d4a12" : "#000000");
+    // Ist ein Teil ausgewählt, wird das Objekt durchsichtig, damit innenliegende Teile zu sehen sind (wie in Orca).
+    const durchsichtig = id === this.ausgewaehlt && this.ausgewaehltTeil !== null;
+    mat.transparent = durchsichtig;
+    mat.opacity = durchsichtig ? 0.3 : 1;
+    mat.depthWrite = !durchsichtig;
+    mat.needsUpdate = true;
+    for (const [uid, t] of this.teile) {
+      if (t.obj !== id) continue;
+      const tm = t.mesh.material as THREE.MeshStandardMaterial;
+      const sel = uid === this.ausgewaehltTeil;
+      tm.color.set(t.typ === "normal_part" ? (sel ? "#69e84a" : mat.color) : TEIL_FARBEN[t.typ]);
+      tm.emissive.set(sel ? "#2a6a1a" : "#000000");
+      if (t.typ !== "normal_part") tm.opacity = sel ? 0.62 : 0.38;
+    }
   }
 
   // ------------------------------------------------------------ Maus
@@ -419,9 +563,17 @@ export class Viewer {
   }
 
   private trefferModell(e: PointerEvent): number | null {
+    return this.treffer(e)?.id ?? null;
+  }
+
+  /** Getroffenes Objekt und ggf. Teil. Teile haben Vorrang, auch wenn sie im Objekt liegen. */
+  private treffer(e: PointerEvent): { id: number; teil: number | null } | null {
     this.strahl(e);
-    const hits = this.raycaster.intersectObjects([...this.modelle.values()].map((o) => o.mesh), false);
-    return hits.length ? (hits[0].object.userData.id as number) : null;
+    const hits = this.raycaster.intersectObjects([...this.modelle.values()].map((o) => o.mesh), true);
+    if (!hits.length) return null;
+    const t = hits.find((h) => h.object.userData.teil !== undefined && h.object.visible);
+    const h = t ?? hits[0];
+    return { id: h.object.userData.id as number, teil: (h.object.userData.teil as number | undefined) ?? null };
   }
 
   private ebenenPunkt(e: PointerEvent): THREE.Vector3 | null {
@@ -440,7 +592,7 @@ export class Viewer {
       if (t) {
         if (this.ausgewaehlt !== t.id) {
           this.waehle(t.id);
-          this.onAuswahl(t.id);
+          this.onAuswahl(t.id, null);
         }
         this.legeAuf(t.id, t.n);
         this.zeigeFlaeche(null);
@@ -448,18 +600,20 @@ export class Viewer {
       }
       return;
     }
-    const id = this.trefferModell(e);
-    if (id === null) return;
+    const tr = this.treffer(e);
+    if (!tr) return;
+    const id = tr.id;
     const start = this.ebenenPunkt(e);
     const o = this.modelle.get(id);
     if (!start || !o) return;
+    if (this.ausgewaehlt !== id || this.ausgewaehltTeil !== tr.teil) {
+      this.waehle(id, tr.teil);
+      this.onAuswahl(id, tr.teil);
+    }
+    // Teile werden mit den Griffen oder im Lagefenster bewegt; Ziehen verschiebt das ganze Objekt.
     this.controls.enabled = false;
     this.ziehen = { id, start, x0: o.mesh.position.x, y0: o.mesh.position.y, bewegt: false };
     this.canvas.setPointerCapture(e.pointerId);
-    if (this.ausgewaehlt !== id) {
-      this.waehle(id);
-      this.onAuswahl(id);
-    }
   }
 
   private bewegen(e: PointerEvent): void {
@@ -494,7 +648,7 @@ export class Viewer {
     } else if (kurz && this.modus === "vorbereiten" && e.button === 0 && this.ausgewaehlt !== null && !this.gizmo.dragging && this.werkzeug !== "flaeche") {
       // Klick ins Leere hebt die Auswahl auf.
       this.waehle(null);
-      this.onAuswahl(null);
+      this.onAuswahl(null, null);
     }
     this.druckPunkt = null;
   }

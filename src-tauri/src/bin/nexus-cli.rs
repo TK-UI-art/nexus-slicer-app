@@ -23,7 +23,10 @@ Befehle:
   orca-json --profil P.toml --ausgabe DIR     Orca-Profile aus Nexus-Profil erzeugen
   platte --profil P.toml [--orca PFAD] [--ausgabe DIR] DATEI@X,Y[,DREHUNG[,SKALIERUNG]][%SCHLÜSSEL=WERT...]...
                                               Modelle an festen Positionen slicen (ohne Anordnen),
-                                              optional mit eigenen Orca-Einstellungen je Objekt
+                                              optional mit eigenen Orca-Einstellungen je Objekt;
+                                              --teil TYP:KÖRPER:GRÖSSE@DX,DY,DZ[%SCHLÜSSEL=WERT] hängt an das
+                                              vorige Modell einen Grundkörper (wuerfel/zylinder/kugel) als
+                                              modifier_part, negative_part, support_blocker … an
   aufloesen --profil P.toml [--orca PFAD] [--ausgabe DIR]
                                               Profil von Orca vollständig auflösen lassen (JSON)
   gcode-info DATEI.gcode                      Druckzeit, Filament, Schichten, Umriss der Bahnen
@@ -156,12 +159,35 @@ fn cmd_platte(args: &[String]) -> Result<ExitCode, String> {
     let mut orca: Option<PathBuf> = None;
     let mut ausgabe = PathBuf::from("nexus-ausgabe");
     let mut teile: Vec<(PathBuf, Placement, std::collections::BTreeMap<String, String>)> = Vec::new();
+    // Zusatzteile je Objekt: (Objektindex, Typ, Netz, Verschiebung, Einstellungen)
+    #[allow(clippy::type_complexity)]
+    let mut zusatz: Vec<(usize, String, mesh::Mesh, [f32; 3], std::collections::BTreeMap<String, String>)> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--profil" => profil = Some(take_value(args, &mut i, "--profil")?.into()),
             "--orca" => orca = Some(take_value(args, &mut i, "--orca")?.into()),
             "--ausgabe" => ausgabe = take_value(args, &mut i, "--ausgabe")?.into(),
+            "--teil" => {
+                // TYP:KÖRPER:GRÖSSE@DX,DY,DZ[%schlüssel=wert…] – gehört zum zuletzt genannten Modell.
+                let v = take_value(args, &mut i, "--teil")?;
+                let obj = teile.len().checked_sub(1).ok_or("--teil erst nach einem Modell angeben")?;
+                let (kopf, rest) = v.split_once('@').ok_or("--teil: erwartet TYP:KÖRPER:GRÖSSE@DX,DY,DZ")?;
+                let k: Vec<&str> = kopf.split(':').collect();
+                if k.len() != 3 {
+                    return Err("--teil: erwartet TYP:KÖRPER:GRÖSSE".into());
+                }
+                let groesse: f32 = k[2].parse().map_err(|_| "--teil: Größe ist keine Zahl")?;
+                let m = mesh::grundkoerper(k[1], groesse).ok_or_else(|| format!("Unbekannter Körper {}", k[1]))?;
+                let mut stuecke = rest.split('%');
+                let d: Vec<f32> = stuecke.next().unwrap_or_default().split(',').map(|x| x.parse().unwrap_or(0.0)).collect();
+                let mut eigene = std::collections::BTreeMap::new();
+                for kv in stuecke.filter(|x| !x.is_empty()) {
+                    let (a, b) = kv.split_once('=').ok_or_else(|| format!("{kv}: erwartet SCHLÜSSEL=WERT"))?;
+                    eigene.insert(a.to_string(), b.to_string());
+                }
+                zusatz.push((obj, k[0].to_string(), m, [d.first().copied().unwrap_or(0.0), d.get(1).copied().unwrap_or(0.0), d.get(2).copied().unwrap_or(0.0)], eigene));
+            }
             other if other.starts_with("--") => return Err(format!("Unbekannte Option {other}")),
             teil => {
                 let (datei, rest) = teil.rsplit_once('@').ok_or_else(|| format!("{teil}: erwartet DATEI@X,Y"))?;
@@ -201,7 +227,22 @@ fn cmd_platte(args: &[String]) -> Result<ExitCode, String> {
     let items: Vec<mesh::PlateItem> = meshes
         .iter()
         .zip(&teile)
-        .map(|((n, m), (_, p, e))| mesh::PlateItem { name: n.as_str(), mesh: m, placement: *p, settings: e })
+        .enumerate()
+        .map(|(i, ((n, m), (_, p, e)))| mesh::PlateItem {
+            name: n.as_str(),
+            mesh: m,
+            placement: *p,
+            settings: e,
+            parts: zusatz
+                .iter()
+                .filter(|z| z.0 == i)
+                .map(|(_, typ, zm, d, ze)| {
+                    let mut matrix = mesh::Matrix::IDENTITY;
+                    matrix.0[3] = *d;
+                    mesh::PlatePart { name: typ.as_str(), mesh: zm, subtype: typ.as_str(), matrix, settings: ze }
+                })
+                .collect(),
+        })
         .collect();
     mesh::write_plate_3mf(&platte, &items).map_err(|e| e.to_string())?;
     let cli = match orca {

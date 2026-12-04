@@ -286,6 +286,13 @@ fn modell_geometrie(id: u32, state: State<'_, AppState>) -> Result<tauri::ipc::R
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+/// Erzeugt einen Grundkörper (Würfel, Zylinder, Kugel) als Modell, z. B. für Modifier.
+#[tauri::command]
+fn grundkoerper(art: String, groesse: f32, name: String, state: State<'_, AppState>) -> Result<ModellInfo, String> {
+    let mesh = mesh::grundkoerper(&art, groesse).ok_or_else(|| format!("Unbekannter Körper: {art}"))?;
+    Ok(registrieren(&state, name, mesh))
+}
+
 #[tauri::command]
 fn modell_entfernen(id: u32, state: State<'_, AppState>) {
     state.modelle.lock().unwrap().remove(&id);
@@ -298,6 +305,18 @@ struct PlattenObjekt {
     id: u32,
     platzierung: Placement,
     /// Eigene Orca-Einstellungen nur für dieses Objekt.
+    #[serde(default)]
+    einstellungen: BTreeMap<String, String>,
+    #[serde(default)]
+    teile: Vec<PlattenTeil>,
+}
+
+/// Modifier, negativer Körper usw.; `matrix` = Lage relativ zum Hauptnetz (3MF, 12 Werte).
+#[derive(Deserialize)]
+struct PlattenTeil {
+    id: u32,
+    typ: String,
+    matrix: [f32; 12],
     #[serde(default)]
     einstellungen: BTreeMap<String, String>,
 }
@@ -328,7 +347,19 @@ async fn platte_slicen(objekte: Vec<PlattenObjekt>, profil: String, app: tauri::
         let mut items = Vec::new();
         for o in &objekte {
             let m = modelle.get(&o.id).ok_or("Modell nicht gefunden")?;
-            items.push(mesh::PlateItem { name: m.name.as_str(), mesh: &m.mesh, placement: o.platzierung, settings: &o.einstellungen });
+            let mut parts = Vec::new();
+            for t in &o.teile {
+                let tm = modelle.get(&t.id).ok_or("Teil nicht gefunden")?;
+                let v = t.matrix;
+                parts.push(mesh::PlatePart {
+                    name: tm.name.as_str(),
+                    mesh: &tm.mesh,
+                    subtype: t.typ.as_str(),
+                    matrix: mesh::Matrix([[v[0], v[1], v[2]], [v[3], v[4], v[5]], [v[6], v[7], v[8]], [v[9], v[10], v[11]]]),
+                    settings: &t.einstellungen,
+                });
+            }
+            items.push(mesh::PlateItem { name: m.name.as_str(), mesh: &m.mesh, placement: o.platzierung, settings: &o.einstellungen, parts });
         }
         mesh::write_plate_3mf(&platte, &items).map_err(fehler)?;
     }
@@ -417,6 +448,7 @@ pub fn run() {
             modell_kopieren,
             modell_geometrie,
             modell_entfernen,
+            grundkoerper,
             platte_slicen,
             gcode_vorschau,
             gcode_speichern,

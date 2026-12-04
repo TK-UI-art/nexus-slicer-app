@@ -146,6 +146,37 @@ jobs:
             tests/fixtures/wuerfel_20mm.stl@90,90 2>&1 | tail -3
           src-tauri/target/release/nexus-cli gcode-info out/a1m/plate_1.gcode
 
+      - name: E) Objekteinstellungen, Modifier und negative Körper
+        run: |
+          set -o pipefail
+          src-tauri/target/release/nexus-cli platte --profil profiles/bambu-a1-mini.toml --orca "$ORCA" --ausgabe out/teile \
+            "tests/fixtures/wuerfel_20mm.stl@50,90%wall_loops=5" \
+            "tests/fixtures/wuerfel_20mm.stl@90,90" --teil "modifier_part:wuerfel:10@0,0,5%sparse_infill_density=100%" \
+            "tests/fixtures/wuerfel_20mm.stl@130,90" --teil "negative_part:zylinder:8@0,0,-1" 2>&1 | tail -3
+          python3 - <<'PY'
+          import re, math, collections
+          z = 0; typ = None; x = y = 0
+          laenge = collections.defaultdict(float)
+          for l in open("out/teile/plate_1.gcode"):
+              if l.startswith("; Z_HEIGHT:"): z = round(float(l.split(":")[1]), 2)
+              m = re.match(r"; FEATURE: (.*)", l)
+              if m: typ = m.group(1).strip()
+              if l[:3] in ("G1 ", "G2 ", "G3 "):
+                  a = re.search(r"X([-\d.]+)", l); b = re.search(r"Y([-\d.]+)", l); e = re.search(r"E([-\d.]+)", l)
+                  X = float(a.group(1)) if a else x; Y = float(b.group(1)) if b else y
+                  if e and float(e.group(1)) > 0 and z in (3.0, 10.0):
+                      obj = 0 if X < 70 else 1 if X < 110 else 2
+                      r = math.hypot(X - 130, Y - 90)
+                      laenge[(obj, z, typ, "innen" if obj == 2 and r < 3.5 else "")] += math.hypot(X - x, Y - y)
+                  x, y = X, Y
+          for k in sorted(laenge): print(k, round(laenge[k]))
+          w = lambda o: laenge[(o, 10.0, "Inner wall", "")]
+          assert w(0) > 3 * w(1), "5 Wände am ersten Würfel erwartet"
+          assert laenge[(1, 10.0, "Internal solid infill", "")] > 50 and laenge[(1, 3.0, "Internal solid infill", "")] < 1, "Modifier: massiv nur ab 5 mm"
+          assert not any(k[0] == 2 and k[1] == 3.0 and k[3] == "innen" for k in laenge), "Negativer Zylinder: Loch in der Mitte"
+          print("OK: Objekteinstellungen, Modifier und negative Körper wirken")
+          PY
+
       - name: Ergebnisse hochladen
         if: always()
         uses: actions/upload-artifact@v4

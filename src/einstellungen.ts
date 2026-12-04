@@ -334,11 +334,14 @@ export class ObjektQuelle implements Quelle {
     private name: () => string,
     private werte: () => Record<string, unknown>,
     private geaendertCb: (vorher: Record<string, unknown>) => void,
+    /** Wert ohne eigene Änderung; für Teile der Wert des Objekts. */
+    private basis: (key: string) => unknown = (k) => stand.wert(k),
+    private titelText = "Objekt",
   ) {
     this.seitenCache = objektSeiten(stand.schema);
   }
   titel(): string {
-    return `Objekt · ${this.name()}`;
+    return `${this.titelText} · ${this.name()}`;
   }
   seiten(): Seite[] {
     return this.seitenCache;
@@ -348,10 +351,10 @@ export class ObjektQuelle implements Quelle {
   }
   wert(k: string): unknown {
     const w = this.werte();
-    return k in w ? w[k] : this.stand.wert(k);
+    return k in w ? w[k] : this.basis(k);
   }
   basisWert(k: string): unknown {
-    return this.stand.wert(k);
+    return this.basis(k);
   }
   geaendert(k: string): boolean {
     return k in this.werte();
@@ -362,7 +365,7 @@ export class ObjektQuelle implements Quelle {
   setze(k: string, v: unknown): void {
     const w = this.werte();
     const vorher = { ...w };
-    if (gleich(v, this.stand.wert(k))) delete w[k];
+    if (gleich(v, this.basis(k))) delete w[k];
     else w[k] = v;
     this.geaendertCb(vorher);
   }
