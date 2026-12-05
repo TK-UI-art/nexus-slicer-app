@@ -243,23 +243,35 @@ fn mac_lage(app: &AppHandle, x: f64, y: f64, w: f64, h: f64) {
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
     use objc2_foundation::{NSPoint, NSRect, NSSize};
-    let (Some(haupt), Some(kind)) = (app.get_webview("main"), app.get_webview(LABEL)) else { return };
-    let (tx, rx) = std::sync::mpsc::channel::<usize>();
-    if haupt.with_webview(move |p| { let _ = tx.send(p.inner() as usize); }).is_err() {
-        return;
-    }
-    let _ = kind.with_webview(move |p| {
-        let Ok(haupt) = rx.recv_timeout(Duration::from_secs(2)) else { return };
-        unsafe {
-            let haupt = haupt as *mut AnyObject;
-            let kind = p.inner() as *mut AnyObject;
-            let eltern: *mut AnyObject = msg_send![&*kind, superview];
-            if eltern.is_null() {
-                return;
-            }
-            let r = NSRect::new(NSPoint::new(x, y), NSSize::new(w.max(50.0), h.max(50.0)));
-            let f: NSRect = msg_send![&*haupt, convertRect: r, toView: eltern];
-            let _: () = msg_send![&*kind, setFrame: f];
+    let Some(kind) = app.get_webview(LABEL) else { return };
+    let app2 = app.clone();
+    let _ = kind.with_webview(move |p| unsafe {
+        let kind = p.inner() as *mut AnyObject;
+        let fenster: *mut AnyObject = msg_send![&*kind, window];
+        let eltern: *mut AnyObject = msg_send![&*kind, superview];
+        if fenster.is_null() || eltern.is_null() {
+            return;
+        }
+        // Die Hauptoberfläche füllt den Inhaltsbereich des Fensters (unter der Titelleiste) aus.
+        let inhalt: *mut AnyObject = msg_send![&*fenster, contentView];
+        let ib: NSRect = msg_send![&*inhalt, bounds];
+        let gedreht: bool = msg_send![&*inhalt, isFlipped];
+        let (w, h) = (w.max(50.0), h.max(50.0));
+        let yy = if gedreht { y } else { ib.size.height - y - h };
+        let r = NSRect::new(NSPoint::new(x, yy), NSSize::new(w, h));
+        let vorher: NSRect = msg_send![&*kind, frame];
+        let f: NSRect = msg_send![&*eltern, convertRect: r, fromView: inhalt];
+        let _: () = msg_send![&*kind, setFrame: f];
+        let eb: NSRect = msg_send![&*eltern, bounds];
+        if std::env::var_os("NEXUS_BIB_DEBUG").is_some() || true {
+            melde(
+                &app2,
+                format!(
+                    "Lage: css y={y:.0} h={h:.0} | Inhalt h={:.0} | Eltern h={:.0} gleich={} | vorher y={:.0} → neu y={:.0}",
+                    ib.size.height, eb.size.height, std::ptr::eq(inhalt, eltern), vorher.origin.y, f.origin.y
+                ),
+                false,
+            );
         }
     });
 }
