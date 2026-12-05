@@ -126,11 +126,18 @@ const zahl = (v: number, stellen = 1) => v.toLocaleString("de-DE", { maximumFrac
 /** Druckbett des aktiven Profils (bis Orca geantwortet hat: Standardwerte). */
 const bettMass = () => (stand?.aktiv?.basisWerte ? stand.bett() : { w: 235, d: 235, h: 250, x0: 0, y0: 0 });
 
+let statusTimer = 0;
+/** Meldung über der Werkzeugleiste. Hinweise verschwinden nach einer Weile, Fehler bleiben bis zum Klick. */
 function status(text: string, art: "fehler" | "info" = "fehler"): void {
   const s = $("status");
   s.textContent = text;
   s.className = art === "info" ? "info" : "";
+  s.title = text ? "Klicken zum Schließen" : "";
+  clearTimeout(statusTimer);
+  // Laufende Vorgänge („… “) bleiben stehen, bis die nächste Meldung kommt.
+  if (text && art === "info" && !text.trimEnd().endsWith("…")) statusTimer = window.setTimeout(() => (s.textContent = ""), 20000);
 }
+$("status").addEventListener("click", () => status(""));
 
 function dauer(s: number): string {
   const h = Math.floor(s / 3600);
@@ -1909,6 +1916,23 @@ listen<{ url: string }>("bibliothek-seite", (e) => {
   }
 });
 listen<{ text: string; fehler: boolean }>("bibliothek-meldung", (e) => bibMeldung(e.payload.text, e.payload.fehler));
+
+const mb = (b: number) => `${zahl(b / 1048576, b < 10 * 1048576 ? 1 : 0)} MB`;
+let downloadDauer = 0;
+listen<{ name: string; geladen: number; gesamt: number | null; sekunden: number; fertig: boolean }>("bibliothek-fortschritt", (e) => {
+  const f = e.payload;
+  const bar = $("bProg");
+  bar.hidden = false;
+  const prozent = f.gesamt ? Math.min(100, (f.geladen / f.gesamt) * 100) : null;
+  bar.classList.toggle("unbestimmt", prozent === null && !f.fertig);
+  $("bProgB").style.width = `${f.fertig ? 100 : prozent ?? 0}%`;
+  const s = `${Math.round(f.sekunden)} s`;
+  if (f.fertig) {
+    downloadDauer = f.sekunden;
+    bibMeldung(`✓ ${mb(f.geladen)} geladen (${s}) – wird auf die Platte gelegt …`);
+  } else if (prozent !== null) bibMeldung(`⬇ Download ${mb(f.geladen)} von ${mb(f.gesamt!)} · ${Math.round(prozent)} % · ${s}`);
+  else bibMeldung(`⬇ Download läuft${f.geladen ? ` · ${mb(f.geladen)}` : ""} · ${s}`);
+});
 listen<{ pfad: string }>("bibliothek-datei", async (e) => {
   let pfade = [e.payload.pfad];
   if (/\.zip$/i.test(e.payload.pfad)) {
@@ -1919,11 +1943,23 @@ listen<{ pfad: string }>("bibliothek-datei", async (e) => {
     }
     if (!pfade.length) return bibMeldung("Im Zip ist keine STL- oder 3MF-Datei.", true);
   }
-  bibMeldung("");
   // Zur Platte wechseln, damit man sieht, wo das Modell gelandet ist.
   schliesseBibliothek();
   setzeModus("vorbereiten");
+  status("Modell wird auf die Platte gelegt …", "info");
+  const t0 = performance.now();
+  const vorher = objekte.length;
   await ladeDateien(pfade);
+  const dauer = (performance.now() - t0) / 1000;
+  $("bProg").hidden = true;
+  bibMeldung("");
+  const neu = objekte.length - vorher;
+  if (neu > 0) {
+    const zeiten = `Download ${zahl(downloadDauer, 1)} s, Übernehmen ${zahl(dauer, 1)} s`;
+    const s = $("status").textContent ?? "";
+    status(`${s && !s.startsWith("Modell wird") ? s + " " : `${neu} ${neu === 1 ? "Modell" : "Modelle"} aus der Bibliothek auf der Platte. `}(${zeiten})`, "info");
+  }
+  downloadDauer = 0;
 });
 
 // ------------------------------------------------------------------ Platten

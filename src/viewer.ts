@@ -455,14 +455,31 @@ export class Viewer {
   private aufsBett(o: ModellObjekt): void {
     o.mesh.updateMatrixWorld(true);
     const box = this.koerperBox(o);
-    if (Number.isFinite(box.min.z)) {
-      o.mesh.position.z -= box.min.z;
+    if (Number.isFinite(box.min.z) && Math.abs(box.min.z) > 1e-9) {
+      const dz = -box.min.z;
+      o.mesh.position.z += dz;
       o.mesh.updateMatrixWorld(true);
+      // Hülle verschiebt sich mit, ohne alle Punkte neu zu rechnen.
+      const netze = [o.mesh, ...o.mesh.children.filter((c) => c instanceof THREE.Mesh && c.userData.typ === "normal_part")] as THREE.Mesh[];
+      const k = netze.map((m) => m.geometry.id + ":" + m.matrixWorld.elements.map((v) => v.toFixed(5)).join(",")).join("|");
+      o.mesh.userData.boxCache = { k, b: box.clone().translate(new THREE.Vector3(0, 0, dz)) };
     }
   }
 
-  /** Genaue Hülle aus Hauptnetz und normalen Teilen (Modifier, negative Körper usw. zählen nicht). */
+  /** Genaue Hülle aus Hauptnetz und normalen Teilen (Modifier, negative Körper usw. zählen nicht).
+   *  Zwischengespeichert, solange sich Lage und Teile nicht ändern (große Modelle haben Millionen Punkte). */
   private koerperBox(o: ModellObjekt): THREE.Box3 {
+    o.mesh.updateMatrixWorld(true);
+    const netze0 = [o.mesh, ...o.mesh.children.filter((c) => c instanceof THREE.Mesh && c.userData.typ === "normal_part")] as THREE.Mesh[];
+    const schluessel = netze0.map((m) => m.geometry.id + ":" + m.matrixWorld.elements.map((v) => v.toFixed(5)).join(",")).join("|");
+    const c = o.mesh.userData.boxCache as { k: string; b: THREE.Box3 } | undefined;
+    if (c && c.k === schluessel) return c.b.clone();
+    const b = this.berechneKoerperBox(o);
+    o.mesh.userData.boxCache = { k: schluessel, b: b.clone() };
+    return b;
+  }
+
+  private berechneKoerperBox(o: ModellObjekt): THREE.Box3 {
     const box = new THREE.Box3();
     const v = new THREE.Vector3();
     const netze = [o.mesh, ...o.mesh.children.filter((c) => c instanceof THREE.Mesh && c.userData.typ === "normal_part")] as THREE.Mesh[];

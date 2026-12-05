@@ -10,7 +10,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::webview::{DownloadEvent, PageLoadEvent, WebviewBuilder};
@@ -23,7 +25,7 @@ const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/60
 #[derive(Default)]
 pub struct BibliothekState {
     /// Download-URL → Zielpfad (macOS meldet den Pfad am Ende nicht zurück).
-    ziele: Mutex<HashMap<String, PathBuf>>,
+    ziele: Mutex<HashMap<String, (PathBuf, Arc<AtomicBool>)>>,
     /// Hält gleichzeitige Aufrufe (z. B. Größenänderung beim Öffnen) vom doppelten Anlegen ab.
     sperre: tokio::sync::Mutex<()>,
 }
@@ -31,6 +33,17 @@ pub struct BibliothekState {
 #[derive(Serialize, Clone)]
 struct Datei {
     pfad: String,
+}
+
+/// Fortschritt eines Downloads für die Leiste über der Bibliothek.
+#[derive(Serialize, Clone)]
+struct Fortschritt {
+    name: String,
+    geladen: u64,
+    /// Gesamtgröße, falls der Server sie nennt.
+    gesamt: Option<u64>,
+    sekunden: f32,
+    fertig: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -128,6 +141,46 @@ pub fn mit_endung(p: &Path) -> Option<PathBuf> {
     Some(neu)
 }
 
+/// Gesamtgröße einer Datei erfragen: erst HEAD, sonst ein Byte per Range (signierte Links erlauben oft nur GET).
+fn gesamtgroesse(url: &str) -> Option<u64> {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(6)).build();
+    if let Ok(r) = agent.head(url).set("User-Agent", UA).call() {
+        if let Some(n) = r.header("Content-Length").and_then(|v| v.parse().ok()).filter(|&n: &u64| n > 0) {
+            return Some(n);
+        }
+    }
+    let r = agent.get(url).set("User-Agent", UA).set("Range", "bytes=0-0").call().ok()?;
+    r.header("Content-Range").and_then(|v| v.rsplit('/').next()).and_then(|v| v.parse().ok())
+}
+
+fn ordner_groesse(ordner: &Path) -> u64 {
+    fs::read_dir(ordner).map(|it| it.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()).unwrap_or(0)
+}
+
+/// Beobachtet einen Download der Webseite: Größe der Datei im eigenen Ordner, alle 0,3 s gemeldet.
+fn beobachte(app: AppHandle, url: String, ziel: PathBuf, fertig: Arc<AtomicBool>) {
+    let name = ziel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let gesamt: Arc<Mutex<Option<u64>>> = Arc::default();
+    {
+        let g = gesamt.clone();
+        std::thread::spawn(move || *g.lock().unwrap() = gesamtgroesse(&url));
+    }
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let ordner = ziel.parent().map(Path::to_path_buf).unwrap_or_default();
+        while !fertig.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(3600) {
+            let _ = app.emit_to(
+                "main",
+                "bibliothek-fortschritt",
+                Fortschritt { name: name.clone(), geladen: ordner_groesse(&ordner), gesamt: *gesamt.lock().unwrap(), sekunden: start.elapsed().as_secs_f32(), fertig: false },
+            );
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let n = ordner_groesse(&ordner);
+        let _ = app.emit_to("main", "bibliothek-fortschritt", Fortschritt { name, geladen: n, gesamt: Some(n), sekunden: start.elapsed().as_secs_f32(), fertig: true });
+    });
+}
+
 fn melde(app: &AppHandle, text: impl Into<String>, fehler: bool) {
     let _ = app.emit_to("main", "bibliothek-meldung", Meldung { text: text.into(), fehler });
 }
@@ -150,12 +203,30 @@ fn lade_link(app: AppHandle, datei: String) {
         if url.scheme() != "https" && url.scheme() != "http" {
             return melde(&app, "Der Link verweist nicht auf eine Web-Adresse.", true);
         }
-        melde(&app, "Lade Modell …", false);
         let ziel = ziel_fuer(&url);
+        let name = ziel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let start = Instant::now();
         let antwort = ureq::get(url.as_str()).set("User-Agent", UA).call();
         let ergebnis = antwort.map_err(|e| e.to_string()).and_then(|r| {
+            let gesamt: Option<u64> = r.header("Content-Length").and_then(|v| v.parse().ok());
             let mut f = fs::File::create(&ziel).map_err(|e| e.to_string())?;
-            std::io::copy(&mut r.into_reader().take(1 << 30), &mut f).map_err(|e| e.to_string())
+            let mut leser = r.into_reader().take(1 << 30);
+            let mut puffer = vec![0u8; 256 * 1024];
+            let (mut geladen, mut gemeldet) = (0u64, Instant::now() - Duration::from_secs(1));
+            loop {
+                let n = leser.read(&mut puffer).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                std::io::Write::write_all(&mut f, &puffer[..n]).map_err(|e| e.to_string())?;
+                geladen += n as u64;
+                if gemeldet.elapsed() > Duration::from_millis(250) {
+                    gemeldet = Instant::now();
+                    let _ = app.emit_to("main", "bibliothek-fortschritt", Fortschritt { name: name.clone(), geladen, gesamt, sekunden: start.elapsed().as_secs_f32(), fertig: false });
+                }
+            }
+            let _ = app.emit_to("main", "bibliothek-fortschritt", Fortschritt { name: name.clone(), geladen, gesamt: Some(geladen), sekunden: start.elapsed().as_secs_f32(), fertig: true });
+            Ok(geladen)
         });
         match ergebnis {
             Ok(_) => fertig(&app, &ziel),
@@ -188,19 +259,28 @@ pub async fn bibliothek(app: AppHandle, aktion: String, url: Option<String>, x: 
             let app_nav = app.clone();
             let app_seite = app.clone();
             let builder = WebviewBuilder::new(LABEL, WebviewUrl::External(start.parse().map_err(|_| "Ungültige Adresse")?))
-                .user_agent(UA)
+                .user_agent(UA);
+            // Unter Linux teilen sich alle Webviews sonst einen WebKit-Kontext; dann gewinnt der
+            // Download-Handler des Hauptfensters und unser Zielordner/Fortschritt greift nicht.
+            #[cfg(target_os = "linux")]
+            let builder = builder.data_directory(crate::app_dir().join("bibliothek-web"));
+            let builder = builder
                 .on_download(move |_wv, ev| {
                     let st = app_dl.state::<BibliothekState>();
                     match ev {
                         DownloadEvent::Requested { url, destination } => {
                             let ziel = ziel_fuer(&url);
                             *destination = ziel.clone();
-                            st.ziele.lock().unwrap().insert(url.to_string(), ziel);
-                            melde(&app_dl, "Lade Modell …", false);
+                            let fertig = Arc::new(AtomicBool::new(false));
+                            st.ziele.lock().unwrap().insert(url.to_string(), (ziel.clone(), fertig.clone()));
+                            beobachte(app_dl.clone(), url.to_string(), ziel, fertig);
                         }
                         DownloadEvent::Finished { url, path, success } => {
-                            let ziel = st.ziele.lock().unwrap().remove(url.as_str());
-                            let pfad = path.filter(|p| p.as_os_str().len() > 0).or(ziel);
+                            let eintrag = st.ziele.lock().unwrap().remove(url.as_str());
+                            if let Some((_, f)) = &eintrag {
+                                f.store(true, Ordering::Relaxed);
+                            }
+                            let pfad = path.filter(|p| p.as_os_str().len() > 0).or(eintrag.map(|e| e.0));
                             match (success, pfad) {
                                 (true, Some(p)) => fertig(&app_dl, &p),
                                 _ => melde(&app_dl, "Download fehlgeschlagen.", true),
