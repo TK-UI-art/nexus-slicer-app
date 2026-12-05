@@ -235,53 +235,26 @@ fn lade_link(app: AppHandle, datei: String) {
     });
 }
 
-/// macOS: Tauri rechnet die Lage eingebetteter Webviews vom Fensterrahmen samt Titelleiste,
-/// dadurch rutscht die Bibliothek nach oben über die eigene Leiste. Darum hier die Lage aus
-/// den Koordinaten der Hauptoberfläche (CSS-Pixel = Punkte) in die des Elternfensters umrechnen.
-#[cfg(target_os = "macos")]
-fn mac_lage(app: &AppHandle, x: f64, y: f64, w: f64, h: f64) {
-    use objc2::msg_send;
-    use objc2::runtime::AnyObject;
-    use objc2_foundation::{NSPoint, NSRect, NSSize};
-    let Some(kind) = app.get_webview(LABEL) else { return };
-    let app2 = app.clone();
-    let _ = kind.with_webview(move |p| unsafe {
-        let kind = p.inner() as *mut AnyObject;
-        let fenster: *mut AnyObject = msg_send![&*kind, window];
-        let eltern: *mut AnyObject = msg_send![&*kind, superview];
-        if fenster.is_null() || eltern.is_null() {
-            return;
-        }
-        // Die Hauptoberfläche füllt den Inhaltsbereich des Fensters (unter der Titelleiste) aus.
-        let inhalt: *mut AnyObject = msg_send![&*fenster, contentView];
-        let ib: NSRect = msg_send![&*inhalt, bounds];
-        let gedreht: bool = msg_send![&*inhalt, isFlipped];
-        let (w, h) = (w.max(50.0), h.max(50.0));
-        let yy = if gedreht { y } else { ib.size.height - y - h };
-        let r = NSRect::new(NSPoint::new(x, yy), NSSize::new(w, h));
-        let vorher: NSRect = msg_send![&*kind, frame];
-        let f: NSRect = msg_send![&*eltern, convertRect: r, fromView: inhalt];
-        let _: () = msg_send![&*kind, setFrame: f];
-        let eb: NSRect = msg_send![&*eltern, bounds];
-        if std::env::var_os("NEXUS_BIB_DEBUG").is_some() || true {
-            melde(
-                &app2,
-                format!(
-                    "Lage: css y={y:.0} h={h:.0} | Inhalt h={:.0} | Eltern h={:.0} gleich={} | vorher y={:.0} → neu y={:.0}",
-                    ib.size.height, eb.size.height, std::ptr::eq(inhalt, eltern), vorher.origin.y, f.origin.y
-                ),
-                false,
-            );
-        }
-    });
+/// macOS: Tauri rechnet die Lage eingebetteter Webviews vom Fensterrahmen samt Titelleiste
+/// (die Bibliothek rutschte um die Titelleiste nach oben über die eigene Leiste).
+/// Rückgabe: Ausgleich in Punkten.
+fn titelleiste(app: &AppHandle) -> f64 {
+    if !cfg!(target_os = "macos") {
+        return 0.0;
+    }
+    let Some(f) = app.get_window("main") else { return 0.0 };
+    let (Ok(s), Ok(o), Ok(i)) = (f.scale_factor(), f.outer_size(), f.inner_size()) else { return 0.0 };
+    let d = (o.height as f64 - i.height as f64) / s;
+    if (0.0..80.0).contains(&d) { d } else { 0.0 }
 }
-#[cfg(not(target_os = "macos"))]
-fn mac_lage(_: &AppHandle, _: f64, _: f64, _: f64, _: f64) {}
 
 /// Zeigt, verbirgt oder steuert die eingebettete Bibliothek.
 /// `aktion`: zeigen (mit Lage und optional neuer Adresse), verbergen, zurueck, vor, neu.
 #[tauri::command]
-pub async fn bibliothek(app: AppHandle, aktion: String, url: Option<String>, x: f64, y: f64, w: f64, h: f64) -> Result<(), String> {
+pub async fn bibliothek(app: AppHandle, aktion: String, url: Option<String>, x: f64, y: f64, w: f64, h: f64) -> Result<String, String> {
+    let dy = titelleiste(&app);
+    let diag = format!("Lage: y={y:.0} h={h:.0} Ausgleich={dy:.0}");
+    let y = y + dy;
     let st = app.state::<BibliothekState>();
     let _g = st.sperre.lock().await;
     let wv = app.get_webview(LABEL);
@@ -292,7 +265,6 @@ pub async fn bibliothek(app: AppHandle, aktion: String, url: Option<String>, x: 
             if let Some(u) = url {
                 wv.navigate(u.parse().map_err(|_| "Ungültige Adresse")?).map_err(|e| e.to_string())?;
             }
-            mac_lage(&app, x, y, w, h);
             wv.show().map_err(|e| e.to_string())?;
             let _ = wv.set_focus();
         }
@@ -354,7 +326,6 @@ pub async fn bibliothek(app: AppHandle, aktion: String, url: Option<String>, x: 
                     }
                 });
             fenster.add_child(builder, LogicalPosition::new(x, y), LogicalSize::new(w.max(50.0), h.max(50.0))).map_err(|e| e.to_string())?;
-            mac_lage(&app, x, y, w, h);
         }
         ("verbergen", Some(wv)) => wv.hide().map_err(|e| e.to_string())?,
         ("zurueck", Some(wv)) => wv.eval("history.back()").map_err(|e| e.to_string())?,
@@ -363,7 +334,7 @@ pub async fn bibliothek(app: AppHandle, aktion: String, url: Option<String>, x: 
         (_, None) => {}
         (a, _) => return Err(format!("Unbekannte Aktion {a}")),
     }
-    Ok(())
+    Ok(diag)
 }
 
 #[cfg(test)]

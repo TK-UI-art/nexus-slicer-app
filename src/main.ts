@@ -1856,10 +1856,13 @@ const SEITEN: Record<string, string> = {
 let bibOffen = false;
 let bibGeladen = false;
 
+let bibDiagGezeigt = false;
 async function bibLage(aktion: string, url?: string): Promise<void> {
   const r = $("bibFlaeche").getBoundingClientRect();
   try {
-    await invoke("bibliothek", { aktion, url: url ?? null, x: r.left, y: r.top, w: r.width, h: r.height });
+    const diag = await invoke<string>("bibliothek", { aktion, url: url ?? null, x: r.left, y: r.top, w: r.width, h: r.height });
+    // Vorübergehend: Lagewerte einmal anzeigen (Fehlersuche Bibliothek auf macOS).
+    if (aktion === "zeigen" && !bibDiagGezeigt) { bibDiagGezeigt = true; status(diag, "info"); }
   } catch (e) {
     bibMeldung(`Bibliothek: ${e}`, true);
   }
