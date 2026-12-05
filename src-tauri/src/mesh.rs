@@ -81,7 +81,7 @@ impl Mesh {
         out
     }
 
-    fn append(&mut self, other: &Mesh, m: &Matrix) {
+    pub fn append(&mut self, other: &Mesh, m: &Matrix) {
         let base = self.vertices.len() as u32;
         self.vertices.extend(other.vertices.iter().map(|v| m.apply(*v)));
         self.triangles.extend(other.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));

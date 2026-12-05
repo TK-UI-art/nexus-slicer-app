@@ -457,6 +457,19 @@ function zeigeModelle(): void {
       oeffneObjektEinstellungen(o);
     }));
     box.append(t);
+    // Teile, Bereiche und Bemalung nur am ausgewählten Objekt aufklappen (wie Orcas Objektliste).
+    const offen = o.id === auswahl || mehrAuswahl.has(o.id);
+    if (!offen) {
+      const n = o.teile.length + o.bereiche.length;
+      if (n) {
+        const z = document.createElement("small");
+        z.className = "tzahl";
+        z.textContent = `+${n}`;
+        z.title = `${n} Teile/Bereiche – Objekt auswählen zum Aufklappen`;
+        t.querySelector("b")?.after(z);
+      }
+      continue;
+    }
     for (const teil of o.teile) {
       const tn = Object.keys(teil.einstellungen).length;
       const tg = [0, 1, 2].map((i) => teil.groesse[i] * Math.abs(teil.lage.s[i]));
@@ -717,6 +730,8 @@ async function ladeDateien(pfade: string[]): Promise<void> {
     try {
       // Nexus-Projekte mit Lage, Teilen und Einstellungen übernehmen.
       if (/\.3mf$/i.test(pfad) && (await oeffneProjekt(pfad, false))) continue;
+      // Projekte aus Bambu Studio / OrcaSlicer (z. B. MakerWorld) mit Teilen und Platten übernehmen.
+      if (/\.3mf$/i.test(pfad) && (await importiereProjekt(pfad))) continue;
       const info = await invoke<ModellInfo>("modell_laden", { pfad });
       await setzeAufPlatte(info);
     } catch (e) {
@@ -1707,6 +1722,122 @@ async function schneide(): Promise<void> {
   status(hinweise.length ? `Geschnitten – ${hinweise.join("; ")}.` : "", hinweise.length ? "fehler" : "info");
 }
 $("cGo").addEventListener("click", schneide);
+
+// ------------------------------------------------------------------ Import aus Bambu Studio / OrcaSlicer
+
+interface ImportAntwort {
+  objekte: {
+    info: ModellInfo;
+    platte: number;
+    einstellungen: Record<string, string>;
+    x: number;
+    y: number;
+    stuetzen: [number, number][];
+    naht: [number, number][];
+    teile: { info: ModellInfo; name: string; typ: TeilTyp; einstellungen: Record<string, string>; x: number; y: number; z: number }[];
+  }[];
+  platten: number;
+  mehrfarbig: boolean;
+  bemalung_vereinfacht: boolean;
+}
+
+/** Übernimmt eine Projekt-3MF fremder Slicer. Die Druckereinstellungen der Datei gelten nicht – nur
+ *  Geometrie, Teile, Modifier, Objekteinstellungen und Platten. Gibt false zurück, wenn es kein Projekt ist. */
+async function importiereProjekt(pfad: string): Promise<boolean> {
+  let a: ImportAntwort | null;
+  try {
+    a = await invoke<ImportAntwort | null>("modell_importieren", { pfad });
+  } catch (e) {
+    status(`${pfad.split(/[\\/]/).pop()}: ${e}`);
+    return true;
+  }
+  if (!a || !a.objekte.length) return false;
+  const erlaubt = new Set((await schema()).arten.objekt ?? []);
+  let verworfen = 0;
+  const filtern = (e: Record<string, string>) => {
+    const r: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(e)) {
+      if (erlaubt.has(k)) r[k] = v;
+      else verworfen++;
+    }
+    return r;
+  };
+  // Platte 1 der Datei landet auf der aktiven Platte, weitere auf neuen Platten.
+  const zuordnung = new Map<number, number>();
+  for (const o of a.objekte) {
+    if (zuordnung.has(o.platte)) continue;
+    zuordnung.set(o.platte, zuordnung.size === 0 ? aktivePlatte : plattenAnzahl++);
+  }
+  const { w: bw, d: bd } = bettMass();
+  const neu: PlattenObjekt[] = [];
+  for (const [quelle, ziel] of zuordnung) {
+    const gruppe = a.objekte.filter((o) => o.platte === quelle);
+    // Gruppe als Ganzes auf dem eigenen Bett zentrieren (die Bettgröße der Datei ist oft unbekannt).
+    const minX = Math.min(...gruppe.map((o) => o.x - o.info.groesse[0] / 2));
+    const maxX = Math.max(...gruppe.map((o) => o.x + o.info.groesse[0] / 2));
+    const minY = Math.min(...gruppe.map((o) => o.y - o.info.groesse[1] / 2));
+    const maxY = Math.max(...gruppe.map((o) => o.y + o.info.groesse[1] / 2));
+    const dx = bw / 2 - (minX + maxX) / 2;
+    const dy = bd / 2 - (minY + maxY) / 2;
+    for (const o of gruppe) {
+      const obj: PlattenObjekt = {
+        ...o.info,
+        lage: neueLage(Math.round((o.x + dx) * 10) / 10, Math.round((o.y + dy) * 10) / 10),
+        einstellungen: filtern(o.einstellungen),
+        teile: o.teile.map((t) => ({
+          uid: naechsteTeilNr++,
+          id: t.info.id,
+          name: t.name,
+          typ: t.typ,
+          groesse: t.info.groesse,
+          lage: { x: t.x, y: t.y, z: t.z, q: [0, 0, 0, 1], s: [1, 1, 1] },
+          einstellungen: filtern(t.einstellungen),
+        })),
+        bereiche: [],
+        schichtprofil: null,
+        stuetzen: ausListe(o.stuetzen, o.info.dreiecke),
+        naht: ausListe(o.naht, o.info.dreiecke),
+        platte: ziel,
+      };
+      neu.push(obj);
+    }
+  }
+  merke();
+  for (const obj of neu) {
+    objekte.push(obj);
+    viewer.fuegeModellHinzu(obj.id, await geometrie(obj.id), obj.lage);
+    for (const t of obj.teile) viewer.fuegeTeilHinzu(obj.id, t.uid, await geometrie(t.id), t.typ, t.lage);
+    obj.lage = viewer.setzeLage(obj.id, obj.lage) ?? obj.lage;
+  }
+  viewer.setzeSichtbar(new Set(auf().map((o) => o.id)));
+  // Passt eine Platte nicht aufs Bett, wird sie neu angeordnet.
+  const vorher = aktivePlatte;
+  for (const ziel of new Set(zuordnung.values())) {
+    const raus = neu.filter((o) => o.platte === ziel).some((o) => {
+      const u = viewer.umriss(o.id);
+      return !u || u.min.x < 0 || u.min.y < 0 || u.max.x > bw || u.max.y > bd;
+    });
+    if (!raus) continue;
+    aktivePlatte = ziel;
+    viewer.setzeSichtbar(new Set(auf().map((o) => o.id)));
+    anordnen();
+    rueck.pop(); // anordnen() merkt sich einen eigenen Schritt; Import und Anordnen sind einer
+  }
+  aktivePlatte = vorher;
+  viewer.setzeSichtbar(new Set(auf().map((o) => o.id)));
+  const hier = auf().filter((o) => neu.includes(o));
+  waehle(hier.length ? hier[hier.length - 1].id : null);
+  nachAenderung();
+  const teile = neu.reduce((n, o) => n + o.teile.length, 0);
+  const hinweise = [`${neu.length} ${neu.length === 1 ? "Objekt" : "Objekte"}${teile ? ` mit ${teile} Teilen/Modifiern` : ""}`];
+  if (zuordnung.size > 1) hinweise.push(`auf ${zuordnung.size} Platten`);
+  const extra: string[] = [];
+  if (a.mehrfarbig) extra.push("mehrfarbig – Nexus druckt noch einfarbig mit dem gewählten Filament");
+  if (a.bemalung_vereinfacht) extra.push("fein gemalte Stützen/Naht vereinfacht übernommen");
+  if (verworfen) extra.push(`${verworfen} Einstellungen der Datei gelten nicht pro Objekt und wurden durch dein Profil ersetzt`);
+  status(`Übernommen: ${hinweise.join(" ")}. Druckereinstellungen aus deinem Profil.${extra.length ? " Hinweis: " + extra.join("; ") + "." : ""}`, "info");
+  return true;
+}
 
 // ------------------------------------------------------------------ Platten
 

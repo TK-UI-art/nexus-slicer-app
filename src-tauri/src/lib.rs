@@ -1,6 +1,7 @@
 pub mod engine;
 pub mod gcode_compare;
 pub mod gcode_preview;
+pub mod import3mf;
 pub mod mesh;
 pub mod schichthoehe;
 pub mod schnitt;
@@ -259,6 +260,120 @@ fn registrieren(state: &AppState, name: String, mesh: Mesh) -> ModellInfo {
     let info = ModellInfo { id, name: name.clone(), groesse: mesh.bounds().map(|b| b.size()).unwrap_or_default(), dreiecke: mesh.triangles.len() };
     state.modelle.lock().unwrap().insert(id, Modell { name, mesh });
     info
+}
+
+#[derive(Serialize)]
+struct ImportTeilAntwort {
+    info: ModellInfo,
+    name: String,
+    typ: String,
+    einstellungen: BTreeMap<String, String>,
+    /// Lage relativ zur Mitte des Hauptnetzes (wie die Ansicht Teile führt).
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+#[derive(Serialize)]
+struct ImportObjektAntwort {
+    info: ModellInfo,
+    platte: usize,
+    einstellungen: BTreeMap<String, String>,
+    /// Mitte des Hauptnetzes in der Quelldatei (die Oberfläche zentriert jede Platte neu).
+    x: f32,
+    y: f32,
+    stuetzen: Vec<(u32, u8)>,
+    naht: Vec<(u32, u8)>,
+    teile: Vec<ImportTeilAntwort>,
+}
+
+#[derive(Serialize)]
+struct ImportAntwort {
+    objekte: Vec<ImportObjektAntwort>,
+    platten: usize,
+    mehrfarbig: bool,
+    bemalung_vereinfacht: bool,
+}
+
+fn liste(v: &Option<Vec<u8>>) -> Vec<(u32, u8)> {
+    v.as_ref().map(|v| v.iter().enumerate().filter(|(_, &z)| z != 0).map(|(i, &z)| (i as u32, z)).collect()).unwrap_or_default()
+}
+
+/// Importiert eine Projekt-3MF aus Bambu Studio / OrcaSlicer mit Teilen, Einstellungen und Platten.
+/// `null`, wenn die Datei keine Projektangaben hat (dann als einfaches Modell laden).
+#[tauri::command]
+async fn modell_importieren(pfad: String, state: State<'_, AppState>) -> Result<Option<ImportAntwort>, String> {
+    let p = PathBuf::from(&pfad);
+    let projekt = tauri::async_runtime::spawn_blocking(move || fs::read(&p).map_err(fehler).and_then(|b| import3mf::lies_projekt(&b).map_err(fehler)))
+        .await
+        .map_err(fehler)??;
+    let Some(projekt) = projekt else { return Ok(None) };
+    let verschiebe = |m: &mesh::Mesh, d: [f32; 3]| {
+        let mut n = mesh::Mesh::default();
+        n.append(m, &mesh::Matrix([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [-d[0], -d[1], -d[2]]]));
+        n
+    };
+    let mut objekte = Vec::new();
+    for o in projekt.objekte {
+        let mut teile = o.teile.into_iter();
+        let Some(haupt) = teile.next() else { continue };
+        let Some(b) = haupt.mesh.bounds() else { continue };
+        let (cx, cy, z0) = ((b.min[0] + b.max[0]) / 2.0, (b.min[1] + b.max[1]) / 2.0, b.min[2]);
+        let hz = (b.max[2] - b.min[2]) / 2.0;
+        let info = registrieren(&state, o.name.clone(), verschiebe(&haupt.mesh, [cx, cy, z0]));
+        let mut antwort_teile = Vec::new();
+        for t in teile {
+            let Some(tb) = t.mesh.bounds() else { continue };
+            let (tx, ty, tz0) = ((tb.min[0] + tb.max[0]) / 2.0, (tb.min[1] + tb.max[1]) / 2.0, tb.min[2]);
+            let thz = (tb.max[2] - tb.min[2]) / 2.0;
+            let tinfo = registrieren(&state, t.name.clone(), verschiebe(&t.mesh, [tx, ty, tz0]));
+            antwort_teile.push(ImportTeilAntwort {
+                info: tinfo,
+                name: t.name,
+                typ: t.typ,
+                einstellungen: t.einstellungen,
+                x: tx - cx,
+                y: ty - cy,
+                z: (tz0 + thz) - (z0 + hz),
+            });
+        }
+        objekte.push(ImportObjektAntwort {
+            info,
+            platte: o.platte,
+            einstellungen: o.einstellungen,
+            x: cx,
+            y: cy,
+            stuetzen: liste(&haupt.stuetzen),
+            naht: liste(&haupt.naht),
+            teile: antwort_teile,
+        });
+    }
+    Ok(Some(ImportAntwort { objekte, platten: projekt.platten, mehrfarbig: projekt.mehrfarbig, bemalung_vereinfacht: projekt.bemalung_vereinfacht }))
+}
+
+/// Entpackt STL/3MF/OBJ-Dateien aus einem Zip (z. B. „alle Dateien“ von Thingiverse) in einen eigenen Ordner.
+#[tauri::command]
+fn zip_entpacken(pfad: String) -> Result<Vec<String>, String> {
+    let datei = fs::File::open(&pfad).map_err(fehler)?;
+    let mut zip = zip::ZipArchive::new(datei).map_err(fehler)?;
+    let ziel = app_dir().join("downloads").join(format!("zip-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)));
+    fs::create_dir_all(&ziel).map_err(fehler)?;
+    let mut raus = Vec::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).map_err(fehler)?;
+        // Nur Dateinamen übernehmen (keine Pfade aus dem Archiv), nur Modellformate.
+        let Some(name) = f.enclosed_name().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())) else { continue };
+        let klein = name.to_ascii_lowercase();
+        if !(klein.ends_with(".stl") || klein.ends_with(".3mf")) || name.starts_with("._") {
+            continue;
+        }
+        let p = ziel.join(&name);
+        let mut aus = fs::File::create(&p).map_err(fehler)?;
+        std::io::copy(&mut f, &mut aus).map_err(fehler)?;
+        raus.push(p.to_string_lossy().into_owned());
+    }
+    raus.sort();
+    Ok(raus)
 }
 
 #[tauri::command]
@@ -644,6 +759,8 @@ pub fn run() {
             modell_geometrie,
             modell_entfernen,
             grundkoerper,
+            modell_importieren,
+            zip_entpacken,
             schneiden,
             unterteilen,
             schichthoehe_adaptiv,

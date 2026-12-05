@@ -240,6 +240,7 @@ aside > .go, aside > .subgo { pointer-events: auto; }
 .tmenu .tmr > span { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .tmenu button { all: unset; box-sizing: border-box; width: 32px; height: 28px; display: grid; place-items: center; border-radius: 8px; cursor: pointer; color: var(--ink); }
 .tmenu button:hover, .tmenu button:focus-visible { background: var(--bg); box-shadow: 0 0 0 1.5px var(--acc); }
+.tile .tzahl { flex: none; color: var(--mute); font-size: 11px; }
 .tile .obz { flex: none; font-style: normal; font-size: 11px; line-height: 16px; min-width: 16px; padding: 0 4px; border-radius: 999px; background: var(--acc); color: #111; text-align: center; }
 
 /* Vorschau: Layer-Regler und Legende */
