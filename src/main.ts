@@ -1915,7 +1915,11 @@ listen<{ url: string }>("bibliothek-seite", (e) => {
     $("bUrl").textContent = e.payload.url;
   }
 });
-listen<{ text: string; fehler: boolean }>("bibliothek-meldung", (e) => bibMeldung(e.payload.text, e.payload.fehler));
+listen<{ text: string; fehler: boolean }>("bibliothek-meldung", (e) => {
+  // Vorübergehende Diagnose der Fensterlage (macOS) unten einblenden, weil die Leiste verdeckt sein kann.
+  if (e.payload.text.startsWith("Lage:")) return status(e.payload.text, "info");
+  bibMeldung(e.payload.text, e.payload.fehler);
+});
 
 const mb = (b: number) => `${zahl(b / 1048576, b < 10 * 1048576 ? 1 : 0)} MB`;
 let downloadDauer = 0;
