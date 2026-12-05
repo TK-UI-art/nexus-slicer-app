@@ -1958,6 +1958,8 @@ version = "0.1.0"
 dependencies = [
  "earcutr",
  "libc",
+ "objc2",
+ "objc2-foundation",
  "quick-xml 0.37.5",
  "serde",
  "serde_json",

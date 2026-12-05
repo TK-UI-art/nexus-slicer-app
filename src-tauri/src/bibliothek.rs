@@ -235,6 +235,37 @@ fn lade_link(app: AppHandle, datei: String) {
     });
 }
 
+/// macOS: Tauri rechnet die Lage eingebetteter Webviews vom Fensterrahmen samt Titelleiste,
+/// dadurch rutscht die Bibliothek nach oben über die eigene Leiste. Darum hier die Lage aus
+/// den Koordinaten der Hauptoberfläche (CSS-Pixel = Punkte) in die des Elternfensters umrechnen.
+#[cfg(target_os = "macos")]
+fn mac_lage(app: &AppHandle, x: f64, y: f64, w: f64, h: f64) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+    let (Some(haupt), Some(kind)) = (app.get_webview("main"), app.get_webview(LABEL)) else { return };
+    let (tx, rx) = std::sync::mpsc::channel::<usize>();
+    if haupt.with_webview(move |p| { let _ = tx.send(p.inner() as usize); }).is_err() {
+        return;
+    }
+    let _ = kind.with_webview(move |p| {
+        let Ok(haupt) = rx.recv_timeout(Duration::from_secs(2)) else { return };
+        unsafe {
+            let haupt = haupt as *mut AnyObject;
+            let kind = p.inner() as *mut AnyObject;
+            let eltern: *mut AnyObject = msg_send![&*kind, superview];
+            if eltern.is_null() {
+                return;
+            }
+            let r = NSRect::new(NSPoint::new(x, y), NSSize::new(w.max(50.0), h.max(50.0)));
+            let f: NSRect = msg_send![&*haupt, convertRect: r, toView: eltern];
+            let _: () = msg_send![&*kind, setFrame: f];
+        }
+    });
+}
+#[cfg(not(target_os = "macos"))]
+fn mac_lage(_: &AppHandle, _: f64, _: f64, _: f64, _: f64) {}
+
 /// Zeigt, verbirgt oder steuert die eingebettete Bibliothek.
 /// `aktion`: zeigen (mit Lage und optional neuer Adresse), verbergen, zurueck, vor, neu.
 #[tauri::command]
@@ -249,6 +280,7 @@ pub async fn bibliothek(app: AppHandle, aktion: String, url: Option<String>, x: 
             if let Some(u) = url {
                 wv.navigate(u.parse().map_err(|_| "Ungültige Adresse")?).map_err(|e| e.to_string())?;
             }
+            mac_lage(&app, x, y, w, h);
             wv.show().map_err(|e| e.to_string())?;
             let _ = wv.set_focus();
         }
@@ -310,6 +342,7 @@ pub async fn bibliothek(app: AppHandle, aktion: String, url: Option<String>, x: 
                     }
                 });
             fenster.add_child(builder, LogicalPosition::new(x, y), LogicalSize::new(w.max(50.0), h.max(50.0))).map_err(|e| e.to_string())?;
+            mac_lage(&app, x, y, w, h);
         }
         ("verbergen", Some(wv)) => wv.hide().map_err(|e| e.to_string())?,
         ("zurueck", Some(wv)) => wv.eval("history.back()").map_err(|e| e.to_string())?,
