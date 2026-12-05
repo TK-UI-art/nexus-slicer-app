@@ -255,6 +255,12 @@ pub async fn bibliothek(app: AppHandle, aktion: String, url: Option<String>, x: 
     let dy = titelleiste(&app);
     let diag = format!("Lage: y={y:.0} h={h:.0} Ausgleich={dy:.0}");
     let y = y + dy;
+    // Vorübergehend zur Fehlersuche: Lagewerte im Fenstertitel (die Webseite kann Meldungen verdecken).
+    if aktion == "zeigen" {
+        if let Some(f) = app.get_window("main") {
+            let _ = f.set_title(&format!("Nexus Slicer – {diag}"));
+        }
+    }
     let st = app.state::<BibliothekState>();
     let _g = st.sperre.lock().await;
     let wv = app.get_webview(LABEL);
