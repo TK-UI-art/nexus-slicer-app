@@ -370,6 +370,10 @@ fieldset.grp { border: 1px solid var(--line); border-radius: 12px; padding: 4px 
 .bbar, .bflaeche { display: none; }
 body.bib .bbar { display: flex; }
 body.bib .bflaeche { display: grid; }
+/* In der Bibliothek braucht es die Seitenleiste nicht: Webseite über die ganze Breite */
+body.bib aside { display: none; }
+body.bib :is(.bbar, .bflaeche) { left: 14px; }
+body.bib #status { left: 50%; }
 body.bib :is(#ptabs, #epop, #cpop, #bpop, #vpop, #mpop, #etb, #leg, #lw, #hw, #lbl, #leer) { display: none !important; }
 .bbar {
   position: absolute; left: 362px; right: 14px; top: 62px; z-index: 3; align-items: center; gap: 4px; padding: 5px 8px;
