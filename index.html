@@ -60,6 +60,7 @@
         <div class="seg" role="tablist">
           <button id="tVor" class="on" role="tab" aria-selected="true">Vorbereiten</button>
           <button id="tVorschau" role="tab" aria-selected="false" disabled title="Erst slicen">Vorschau</button>
+          <button id="tBib" role="tab" aria-selected="false" title="Modelle von MakerWorld, Printables und Thingiverse">Bibliothek</button>
         </div>
 
         <button class="round" id="themeBtn" aria-haspopup="menu" aria-expanded="false" aria-label="Darstellung">
@@ -83,6 +84,13 @@
 
         <!-- Vorbereiten: Werkzeuge für das gewählte Modell -->
         <div class="ptabs" id="ptabs" role="tablist" aria-label="Platten"></div>
+        <div class="bbar" id="bbar" role="toolbar" aria-label="Bibliothek">
+          <button type="button" data-site="makerworld">MakerWorld</button><button type="button" data-site="printables">Printables</button><button type="button" data-site="thingiverse">Thingiverse</button>
+          <i></i>
+          <button type="button" class="bn" id="bZur" title="Zurück" aria-label="Zurück">‹</button><button type="button" class="bn" id="bVw" title="Vor" aria-label="Vor">›</button><button type="button" class="bn" id="bNeu" title="Neu laden" aria-label="Neu laden">⟳</button>
+          <span class="burl" id="bUrl"></span><span class="bmeld" id="bMeld"></span>
+        </div>
+        <div class="bflaeche" id="bibFlaeche"><p>Seite wird geladen …<br><small>Modell öffnen und „Herunterladen“ bzw. „In Bambu Studio/OrcaSlicer öffnen“ wählen – es landet direkt auf der Platte.</small></p></div>
         <div class="epop" id="epop" hidden role="group" aria-label="Lage des Objekts">
           <div class="eh"><b id="eName"></b><button type="button" class="ek" id="eReset" title="Drehung, Größe und Spiegelung zurücksetzen">Zurücksetzen</button></div>
           <span class="warn" id="eWarn"></span>

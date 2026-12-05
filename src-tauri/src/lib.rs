@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod bibliothek;
 pub mod gcode_compare;
 pub mod gcode_preview;
 pub mod import3mf;
@@ -742,6 +743,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
+        .manage(bibliothek::BibliothekState::default())
         .invoke_handler(tauri::generate_handler![
             app_info,
             engine_status,
@@ -759,6 +761,7 @@ pub fn run() {
             modell_geometrie,
             modell_entfernen,
             grundkoerper,
+            bibliothek::bibliothek,
             modell_importieren,
             zip_entpacken,
             schneiden,

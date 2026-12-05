@@ -1839,6 +1839,93 @@ async function importiereProjekt(pfad: string): Promise<boolean> {
   return true;
 }
 
+// ------------------------------------------------------------------ Bibliothek
+
+const SEITEN: Record<string, string> = {
+  makerworld: "https://makerworld.com/",
+  printables: "https://www.printables.com/",
+  thingiverse: "https://www.thingiverse.com/",
+};
+let bibOffen = false;
+let bibGeladen = false;
+
+async function bibLage(aktion: string, url?: string): Promise<void> {
+  const r = $("bibFlaeche").getBoundingClientRect();
+  try {
+    await invoke("bibliothek", { aktion, url: url ?? null, x: r.left, y: r.top, w: r.width, h: r.height });
+  } catch (e) {
+    bibMeldung(`Bibliothek: ${e}`, true);
+  }
+}
+
+async function zeigeBibliothek(seite?: string): Promise<void> {
+  bibOffen = true;
+  document.body.classList.add("bib");
+  for (const [id, an] of [["tVor", false], ["tVorschau", false], ["tBib", true]] as const) {
+    $(id).classList.toggle("on", an);
+    $(id).setAttribute("aria-selected", String(an));
+  }
+  await new Promise((r) => requestAnimationFrame(r));
+  const url = seite ? SEITEN[seite] : bibGeladen ? undefined : SEITEN[localStorage.getItem("nexus.bibseite") ?? "makerworld"] ?? SEITEN.makerworld;
+  if (seite) localStorage.setItem("nexus.bibseite", seite);
+  bibGeladen = true;
+  await bibLage("zeigen", url);
+}
+
+function schliesseBibliothek(): void {
+  if (!bibOffen) return;
+  bibOffen = false;
+  document.body.classList.remove("bib");
+  $("tBib").classList.remove("on");
+  $("tBib").setAttribute("aria-selected", "false");
+  invoke("bibliothek", { aktion: "verbergen", url: null, x: 0, y: 0, w: 0, h: 0 }).catch(() => {});
+}
+
+function bibMeldung(text: string, fehler = false): void {
+  const m = $("bMeld");
+  m.textContent = text;
+  m.classList.toggle("fehler", fehler);
+}
+
+$("tBib").addEventListener("click", () => zeigeBibliothek());
+for (const b of document.querySelectorAll<HTMLButtonElement>("[data-site]")) {
+  b.addEventListener("click", () => zeigeBibliothek(b.dataset.site));
+}
+$("bZur").addEventListener("click", () => bibLage("zurueck"));
+$("bVw").addEventListener("click", () => bibLage("vor"));
+$("bNeu").addEventListener("click", () => bibLage("neu"));
+new ResizeObserver(() => bibOffen && bibLage("zeigen")).observe($("bibFlaeche"));
+window.addEventListener("resize", () => bibOffen && bibLage("zeigen"));
+
+listen<{ url: string }>("bibliothek-seite", (e) => {
+  try {
+    const u = new URL(e.payload.url);
+    $("bUrl").textContent = u.host + u.pathname;
+    for (const b of document.querySelectorAll<HTMLButtonElement>("[data-site]")) {
+      b.classList.toggle("on", u.host.includes(b.dataset.site!));
+    }
+  } catch {
+    $("bUrl").textContent = e.payload.url;
+  }
+});
+listen<{ text: string; fehler: boolean }>("bibliothek-meldung", (e) => bibMeldung(e.payload.text, e.payload.fehler));
+listen<{ pfad: string }>("bibliothek-datei", async (e) => {
+  let pfade = [e.payload.pfad];
+  if (/\.zip$/i.test(e.payload.pfad)) {
+    try {
+      pfade = await invoke<string[]>("zip_entpacken", { pfad: e.payload.pfad });
+    } catch (err) {
+      return bibMeldung(`Zip konnte nicht entpackt werden: ${err}`, true);
+    }
+    if (!pfade.length) return bibMeldung("Im Zip ist keine STL- oder 3MF-Datei.", true);
+  }
+  bibMeldung("");
+  // Zur Platte wechseln, damit man sieht, wo das Modell gelandet ist.
+  schliesseBibliothek();
+  setzeModus("vorbereiten");
+  await ladeDateien(pfade);
+});
+
 // ------------------------------------------------------------------ Platten
 
 function zeigePlatten(): void {
@@ -2394,8 +2481,14 @@ $<HTMLSelectElement>("schema").addEventListener("change", (e) => {
 });
 $<HTMLInputElement>("travel").addEventListener("change", (e) => viewer.zeigeLeerfahrten((e.target as HTMLInputElement).checked));
 
-$("tVor").addEventListener("click", () => setzeModus("vorbereiten"));
-$("tVorschau").addEventListener("click", () => setzeModus("vorschau"));
+$("tVor").addEventListener("click", () => {
+  schliesseBibliothek();
+  setzeModus("vorbereiten");
+});
+$("tVorschau").addEventListener("click", () => {
+  schliesseBibliothek();
+  setzeModus("vorschau");
+});
 $("ls").addEventListener("input", () => {
   $<HTMLInputElement>("hs").value = "1000";
   schichtGeaendert();
@@ -2520,6 +2613,11 @@ async function start(): Promise<void> {
       $<HTMLInputElement>("ls").value = String(Math.round(schichten.length * 0.55));
       schichtGeaendert();
       viewer.naheAnsicht();
+    }, 1500);
+  } else if (testFenster?.startsWith("bibliothek:")) {
+    setTimeout(async () => {
+      await zeigeBibliothek();
+      await bibLage("zeigen", testFenster.slice(11));
     }, 1500);
   } else if (testFenster === "mehrfach") {
     setTimeout(async () => {

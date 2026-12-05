@@ -123,7 +123,7 @@ aside > .go, aside > .subgo { pointer-events: auto; }
   position: absolute; left: calc(50% + 170px); top: 10px; transform: translateX(-50%); z-index: 3; display: flex;
   background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 4px; box-shadow: 0 2px 10px rgba(0,0,0,.18);
 }
-.seg button { all: unset; cursor: pointer; padding: 8px 44px; border-radius: 999px; font-size: 15px; font-weight: 500; color: var(--ink); }
+.seg button { all: unset; cursor: pointer; padding: 8px 32px; border-radius: 999px; font-size: 15px; font-weight: 500; color: var(--ink); }
 .seg button.on { background: var(--acc); color: #101010; }
 .seg button:not(.on):not(:disabled):hover { background: var(--bg); }
 .seg button:disabled { color: var(--mute); cursor: default; }
@@ -359,3 +359,26 @@ fieldset.grp { border: 1px solid var(--line); border-radius: 12px; padding: 4px 
 .fpn { font-size: 11px; color: var(--mute); }
 .dw { all: unset; box-sizing: border-box; display: block; width: 100%; cursor: pointer; padding: 6px 8px; border-radius: 10px; font-size: 13px; }
 .dw:hover { background: var(--bg); }
+
+/* Bibliothek: eingebettete Webseite über der Ansicht */
+.bbar, .bflaeche { display: none; }
+body.bib .bbar { display: flex; }
+body.bib .bflaeche { display: grid; }
+body.bib :is(#ptabs, #epop, #cpop, #bpop, #vpop, #mpop, #etb, #leg, #lw, #hw, #lbl, #leer) { display: none !important; }
+.bbar {
+  position: absolute; left: 362px; right: 14px; top: 62px; z-index: 3; align-items: center; gap: 4px; padding: 5px 8px;
+  background: var(--card); border: 1px solid var(--line); border-radius: 999px; box-shadow: 0 2px 10px rgba(0,0,0,.12); font-size: 13px;
+}
+.bbar button { all: unset; cursor: pointer; padding: 5px 12px; border-radius: 999px; color: var(--ink); }
+.bbar button.on { background: var(--acc); color: #111; }
+.bbar button:hover { box-shadow: 0 0 0 1.5px var(--acc); }
+.bbar button.bn { padding: 5px 9px; font-size: 15px; }
+.bbar > i { width: 1px; align-self: stretch; margin: 2px 6px; background: var(--line); }
+.bbar .burl { flex: 1; min-width: 0; color: var(--mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-left: 6px; }
+.bbar .bmeld { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.bbar .bmeld.fehler { color: var(--err); }
+.bflaeche {
+  position: absolute; left: 362px; right: 14px; top: 108px; bottom: 14px; z-index: 2; place-items: center; text-align: center;
+  background: var(--card); border: 1px solid var(--line); border-radius: 12px; color: var(--mute); font-size: 14px;
+}
+.bflaeche small { font-size: 12px; }
