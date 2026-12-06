@@ -5,6 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import * as THREE from "three";
+import { Kalibrierfenster, TestBlock } from "./kalibrieren";
 import { Farbschema, Lage, SCHEMA_NAMEN, Schicht, TEIL_FARBEN, TYP_FARBEN, TYP_NAMEN, TeilLage, TeilTyp, VERLAUF, Viewer, Werkzeug, neueLage } from "./viewer";
 import {
   Art, Basis, Einstellungsfenster, Katalog, KatalogEintrag, ObjektQuelle, Profilstand, alsText, anzeigeWert, katalog, orcaText, passende, schema,
@@ -106,6 +107,7 @@ const viewer = new Viewer($<HTMLCanvasElement>("cv"));
 let profile: ProfilEintrag[] = [];
 let stand: Profilstand | null = null;
 let fenster: Einstellungsfenster | null = null;
+let kalibrierung: Kalibrierfenster | null = null;
 let engine: EngineStatus | null = null;
 let objekte: PlattenObjekt[] = [];
 let auswahl: number | null = null;
@@ -341,6 +343,44 @@ function zeigeWerte(): void {
 }
 
 $("alleEinstellungen").addEventListener("click", () => fenster?.oeffne("prozess"));
+$("kalibrieren").addEventListener("click", () => {
+  fenster?.schliessen();
+  kalibrierung?.oeffne();
+});
+
+/** Kalibrier-Testplatte: Blöcke 20 × 20 × 3 mm im 3×3-Raster (Index 0 vorne links) plus Punkt-Marker links von Block 0. */
+async function legeTestplatteAn(bloecke: TestBlock[], titel: string): Promise<void> {
+  if (beschaeftigt) return;
+  if (bibOffen) schliesseBibliothek();
+  merke();
+  if (auf().length) neuePlatte();
+  status(`${titel}: Testplatte wird angelegt …`, "info");
+  const { w: bw, d: bd } = bettMass();
+  const abstand = 28;
+  const mitte = (i: number) => ({ x: bw / 2 + ((i % 3) - 1) * abstand, y: bd / 2 + (Math.floor(i / 3) - 1) * abstand });
+  const lege = async (art: string, groesse: number, name: string, hoehe: number, x: number, y: number, einstellungen: Record<string, unknown>) => {
+    const info = await invoke<ModellInfo>("grundkoerper", { art, groesse, name });
+    await setzeAufPlatte(info);
+    const o = objekte[objekte.length - 1];
+    o.lage.s = [1, 1, hoehe / groesse];
+    o.lage = viewer.setzeLage(o.id, o.lage) ?? o.lage;
+    o.einstellungen = einstellungen;
+    setzeXY(o, x, y);
+  };
+  try {
+    for (const [i, b] of bloecke.entries()) {
+      const m = mitte(i);
+      await lege("wuerfel", 20, b.name, 3, m.x, m.y, b.einstellungen);
+    }
+    const m0 = mitte(0);
+    await lege("zylinder", 5, "Markierung", 2, m0.x - 15, m0.y, {});
+    waehle(null);
+    nachAenderung();
+    status(`${titel}: Testplatte angelegt. Jetzt „Platte slicen“ und drucken.`, "info");
+  } catch (e) {
+    status(`Testplatte konnte nicht angelegt werden: ${e}`);
+  }
+}
 
 // ------------------------------------------------------------------ Drucker hinzufügen (Katalog)
 
@@ -2619,9 +2659,11 @@ async function start(): Promise<void> {
   const sch = await schema();
   stand = new Profilstand(sch);
   fenster = new Einstellungsfenster(stand, sch);
+  kalibrierung = new Kalibrierfenster({ stand: () => stand, legeTestplatteAn, status });
   let letztesBett = "";
   stand.onFehler = (t) => status(t);
   stand.onAenderung = () => {
+    kalibrierung?.aktualisiere();
     const b = bettMass();
     const sig = `${b.w}x${b.d}x${b.h}`;
     if (sig !== letztesBett && stand?.aktiv?.basisWerte) {
@@ -2661,6 +2703,18 @@ async function start(): Promise<void> {
     setTimeout(async () => {
       await zeigeBibliothek();
       await bibLage("zeigen", testFenster.slice(11));
+    }, 1500);
+  } else if (testFenster?.startsWith("kalibrieren")) {
+    // kalibrieren | kalibrieren-grob | kalibrieren-grob-wahl
+    setTimeout(async () => {
+      for (let i = 0; i < 40 && !stand?.aktiv?.basisWerte; i++) await new Promise((r) => setTimeout(r, 250));
+      $("kalibrieren").click();
+      if (testFenster.includes("grob")) {
+        (document.querySelector("#kGrob") as HTMLButtonElement).click();
+        await new Promise((r) => setTimeout(r, 2500));
+        if (testFenster.endsWith("wahl")) (document.querySelector('.kfeld[data-i="5"]') as HTMLButtonElement)?.click();
+        if (testFenster.endsWith("slice")) await slicen();
+      }
     }, 1500);
   } else if (testFenster === "mehrfach") {
     setTimeout(async () => {
