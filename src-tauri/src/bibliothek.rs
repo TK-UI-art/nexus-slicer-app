@@ -243,9 +243,19 @@ fn titelleiste(app: &AppHandle) -> f64 {
         return 0.0;
     }
     let Some(f) = app.get_window("main") else { return 0.0 };
-    let (Ok(s), Ok(o), Ok(i)) = (f.scale_factor(), f.outer_size(), f.inner_size()) else { return 0.0 };
-    let d = (o.height as f64 - i.height as f64) / s;
-    if (0.0..80.0).contains(&d) { d } else { 0.0 }
+    let Ok(s) = f.scale_factor() else { return 0.0 };
+    // Größenunterschied (falls tao den Inhaltsbereich ohne Titelleiste meldet) …
+    let groesse = match (f.outer_size(), f.inner_size()) {
+        (Ok(o), Ok(i)) => (o.height as f64 - i.height as f64) / s,
+        _ => 0.0,
+    };
+    // … sonst Lageunterschied zwischen Rahmen und Inhaltsbereich.
+    let lage = match (f.outer_position(), f.inner_position()) {
+        (Ok(o), Ok(i)) => (i.y as f64 - o.y as f64) / s,
+        _ => 0.0,
+    };
+    let d = groesse.max(lage);
+    if (0.0..80.0).contains(&d) && d > 0.5 { d } else { 28.0 }
 }
 
 /// Zeigt, verbirgt oder steuert die eingebettete Bibliothek.
