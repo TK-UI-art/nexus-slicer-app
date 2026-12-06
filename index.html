@@ -21,7 +21,11 @@
         <div class="bd">
           <input type="search" class="csuche" id="filamentSuche" placeholder="Filament suchen, z. B. PETG">
           <div class="tiles" id="filamente" role="group" aria-label="Filamente"></div>
-          <button type="button" class="sbtn breit" id="kalibrieren">Kalibrieren …</button>
+          <div class="wkacheln" id="filamentWerte" role="group" aria-label="Wichtigste Filamentwerte"></div>
+          <div class="tiles zwei">
+            <button type="button" class="tile mehr" id="kalibrieren"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 20h16M7 20V10M12 20V4M17 20v-7"/></svg><b>Kalibrieren</b></button>
+            <button type="button" class="tile mehr" id="filamentExperte"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg><b>Experte</b></button>
+          </div>
         </div>
       </section>
 
@@ -38,9 +42,11 @@
         <button class="hd" aria-expanded="false"><b class="n">4</b><span class="t">Druckeinstellungen</span><span class="ck" aria-hidden="true">✓</span></button>
         <div class="bd">
           <div class="tiles" id="prozesse" role="group" aria-label="Prozessprofile"></div>
-          <div class="kv" id="werte"></div>
+          <div class="wkacheln" id="werte" role="group" aria-label="Wichtigste Druckeinstellungen"></div>
           <p class="hint" id="werteHinweis"></p>
-          <button type="button" class="sbtn breit" id="alleEinstellungen">Alle Einstellungen …</button>
+          <div class="tiles">
+            <button type="button" class="tile mehr" id="alleEinstellungen" title="Alle Orca-Einstellungen mit Suche"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/></svg><b>Experte</b><small>alle Einstellungen</small></button>
+          </div>
         </div>
       </section>
 

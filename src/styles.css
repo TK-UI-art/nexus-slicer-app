@@ -414,3 +414,25 @@ body.bib :is(#ptabs, #epop, #cpop, #bpop, #vpop, #mpop, #etb, #leg, #lw, #hw, #l
 .kneu { font-size: 13px; margin: 6px 0 10px; }
 .chint.warn { color: var(--err); }
 #kalibrieren { margin-top: 8px; }
+
+/* Einfach-Kacheln: wichtigste Werte direkt in der Karte bearbeiten */
+.wkacheln { display: grid; gap: 6px; margin-top: 10px; }
+.wkacheln .r.wk { padding: 6px 8px 6px 12px; border-radius: 14px; background: var(--bg); min-height: 34px; font-size: 13px; }
+.wkacheln .r.wk > span:first-child { color: var(--ink); }
+.wkacheln .r.wk.chg { box-shadow: 0 0 0 1.5px var(--acc); }
+.wkacheln .r.wk select { max-width: 150px; }
+.wkacheln .r.wk .nu input { width: 64px; }
+.tiles.zwei { grid-template-columns: 1fr 1fr; margin-top: 8px; }
+.tile.mehr { margin-top: 0; }
+.tile.mehr b { font-weight: 500; }
+#alleEinstellungen { margin-top: 8px; }
+#kalibrieren { margin-top: 0; }
+
+/* Werkzeug-Kacheln am ausgewählten Modell */
+.wzk { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; margin: 0 0 4px 14px; }
+.wz { all: unset; box-sizing: border-box; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 7px 2px 6px; border-radius: 12px; background: var(--bg); color: var(--ink); font-size: 10.5px; text-align: center; }
+.wz svg { width: 18px; height: 18px; }
+.wz:hover { box-shadow: 0 0 0 1.5px var(--acc); }
+.wz[aria-pressed="true"] { background: var(--acc); color: #111; }
+.wz:disabled { opacity: .4; cursor: default; box-shadow: none; }
+.wz:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }

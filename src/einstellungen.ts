@@ -499,31 +499,7 @@ export class Einstellungsfenster {
   }
 
   private zeile(key: string): string {
-    const def = this.schema.optionen[key];
-    const v = this.q.wert(key);
-    const t = alsText(v);
-    const chg = this.q.geaendert(key);
-    const tip = esc([def.hilfe_de ?? "", `(${key})`].join(" "));
-    const label = esc(def.voll_de ?? def.label_de);
-    const reset = `<button type="button" class="frs" data-r="${key}" title="Auf ${this.q.basisName} zurücksetzen: ${esc(anzeigeWert(def, this.q.basisWert(key)))}">↺</button>`;
-    let ctl: string;
-    const dis = def.nurlesen ? " disabled" : "";
-    if (def.typ.startsWith("Bool")) {
-      ctl = `<label class="sw"><input type="checkbox" data-k="${key}"${t === "1" || t === "true" ? " checked" : ""}${dis}><i></i></label>`;
-    } else if (def.werte) {
-      const opts = def.werte.map(([w, l]) => `<option value="${esc(w)}"${w === t ? " selected" : ""}>${esc(l)}</option>`);
-      if (!def.werte.some((w) => w[0] === t)) opts.unshift(`<option value="${esc(t)}" selected>${esc(t)}</option>`);
-      ctl = `<select data-k="${key}"${dis}>${opts.join("")}</select>`;
-    } else if (def.mehrzeilig) {
-      return `<div class="r rt${chg ? " chg" : ""}" title="${tip}"><span>${label}</span>${reset}</div><textarea data-k="${key}" rows="6" spellcheck="false"${dis}>${esc(t)}</textarea>`;
-    } else if (def.typ === "Points") {
-      const s = Array.isArray(v) ? v.join(", ") : t;
-      ctl = `<span class="nu"><input type="text" class="breit" data-k="${key}" value="${esc(s)}"${dis}></span>`;
-    } else {
-      const breit = /^String/.test(def.typ) ? " breit" : "";
-      ctl = `<span class="nu"><input type="text" class="${breit}" data-k="${key}" value="${esc(t)}"${dis}><i>${esc(def.einheit ?? "")}</i></span>`;
-    }
-    return `<div class="r${chg ? " chg" : ""}" title="${tip}"><span>${label}</span>${reset}${ctl}</div>`;
+    return zeileHtml(this.schema, this.q, key);
   }
 
   private verbinde(): void {
@@ -554,47 +530,83 @@ export class Einstellungsfenster {
         this.el.querySelector(".fbody")?.scrollTo(0, 0);
       });
     }
-    for (const b of this.el.querySelectorAll<HTMLButtonElement>("[data-r]")) {
-      b.addEventListener("click", () => {
-        this.q.zuruecksetzen(b.dataset.r!);
-        this.zeichne();
-      });
-    }
-    for (const el of this.el.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>("[data-k]")) {
-      const key = el.dataset.k!;
-      const def = this.schema.optionen[key];
-      const uebernehmen = () => {
-        const alt = this.q.wert(key);
-        let neu: unknown;
-        if (el instanceof HTMLInputElement && el.type === "checkbox") neu = mitErstem(alt, el.checked ? "1" : "0", def.typ);
-        else if (def.typ === "Points") neu = el.value.split(/[,;]\s*/).map((s) => s.trim()).filter(Boolean);
-        else {
-          let s = el.value;
-          if (/Float|Int|Percent/.test(def.typ)) {
-            s = s.trim().replace(",", ".");
-            const zahl = parseFloat(s);
-            if (s !== "" && !Number.isFinite(zahl)) {
-              el.classList.add("bad");
-              return;
-            }
-            if (Number.isFinite(zahl) && ((def.min !== undefined && zahl < def.min) || (def.max !== undefined && zahl > def.max))) {
-              el.classList.add("bad");
-              el.title = `Erlaubt: ${def.min ?? "…"} bis ${def.max ?? "…"}`;
-              return;
-            }
-          }
-          el.classList.remove("bad");
-          neu = mitErstem(alt, s, def.typ);
-        }
-        this.q.setze(key, neu);
-        const r = el.closest(".r") ?? el.previousElementSibling;
-        r?.classList.toggle("chg", this.q.geaendert(key));
-        this.el.querySelector(".fpn")!.textContent = (() => {
-          const n = this.q.anzahl();
-          return `${n ? `${n} eigene ${n === 1 ? "Änderung" : "Änderungen"}` : "Keine eigenen Änderungen"} · OrcaSlicer ${this.schema.orca_version}`;
-        })();
-      };
-      el.addEventListener("change", uebernehmen);
-    }
+    verbindeZeilen(this.el, this.schema, this.q, () => {
+      this.el.querySelector(".fpn")!.textContent = (() => {
+        const n = this.q.anzahl();
+        return `${n ? `${n} eigene ${n === 1 ? "Änderung" : "Änderungen"}` : "Keine eigenen Änderungen"} · OrcaSlicer ${this.schema.orca_version}`;
+      })();
+    }, () => this.zeichne());
   }
 }
+
+/** Steuerelemente aus `zeileHtml` verbinden: Werte übernehmen (mit Grenzprüfung) und Zurücksetzen. */
+export function verbindeZeilen(root: ParentNode, schema: Schema, q: Quelle, geaendert?: () => void, neuZeichnen?: () => void): void {
+  for (const b of root.querySelectorAll<HTMLButtonElement>("[data-r]")) {
+    b.addEventListener("click", () => {
+      q.zuruecksetzen(b.dataset.r!);
+      neuZeichnen?.();
+    });
+  }
+  for (const el of root.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>("[data-k]")) {
+    const key = el.dataset.k!;
+    const def = schema.optionen[key];
+    const uebernehmen = () => {
+      const alt = q.wert(key);
+      let neu: unknown;
+      if (el instanceof HTMLInputElement && el.type === "checkbox") neu = mitErstem(alt, el.checked ? "1" : "0", def.typ);
+      else if (def.typ === "Points") neu = el.value.split(/[,;]\s*/).map((s) => s.trim()).filter(Boolean);
+      else {
+        let s = el.value;
+        if (/Float|Int|Percent/.test(def.typ)) {
+          s = s.trim().replace(",", ".");
+          const zahl = parseFloat(s);
+          if (s !== "" && !Number.isFinite(zahl)) {
+            el.classList.add("bad");
+            return;
+          }
+          if (Number.isFinite(zahl) && ((def.min !== undefined && zahl < def.min) || (def.max !== undefined && zahl > def.max))) {
+            el.classList.add("bad");
+            el.title = `Erlaubt: ${def.min ?? "…"} bis ${def.max ?? "…"}`;
+            return;
+          }
+        }
+        el.classList.remove("bad");
+        neu = mitErstem(alt, s, def.typ);
+      }
+      q.setze(key, neu);
+      const r = el.closest(".r") ?? el.previousElementSibling;
+      r?.classList.toggle("chg", q.geaendert(key));
+      geaendert?.();
+    };
+    el.addEventListener("change", uebernehmen);
+  }
+}
+
+export function zeileHtml(schema: Schema, q: Quelle, key: string, kurz?: string): string {
+  const def = schema.optionen[key];
+  const v = q.wert(key);
+  const t = alsText(v);
+  const chg = q.geaendert(key);
+  const tip = esc([def.hilfe_de ?? "", `(${key})`].join(" "));
+  const label = esc(kurz ?? def.voll_de ?? def.label_de);
+  const reset = `<button type="button" class="frs" data-r="${key}" title="Auf ${q.basisName} zurücksetzen: ${esc(anzeigeWert(def, q.basisWert(key)))}">↺</button>`;
+  let ctl: string;
+  const dis = def.nurlesen ? " disabled" : "";
+  if (def.typ.startsWith("Bool")) {
+    ctl = `<label class="sw"><input type="checkbox" data-k="${key}"${t === "1" || t === "true" ? " checked" : ""}${dis}><i></i></label>`;
+  } else if (def.werte) {
+    const opts = def.werte.map(([w, l]) => `<option value="${esc(w)}"${w === t ? " selected" : ""}>${esc(l)}</option>`);
+    if (!def.werte.some((w) => w[0] === t)) opts.unshift(`<option value="${esc(t)}" selected>${esc(t)}</option>`);
+    ctl = `<select data-k="${key}"${dis}>${opts.join("")}</select>`;
+  } else if (def.mehrzeilig) {
+    return `<div class="r rt${chg ? " chg" : ""}" title="${tip}"><span>${label}</span>${reset}</div><textarea data-k="${key}" rows="6" spellcheck="false"${dis}>${esc(t)}</textarea>`;
+  } else if (def.typ === "Points") {
+    const s = Array.isArray(v) ? v.join(", ") : t;
+    ctl = `<span class="nu"><input type="text" class="breit" data-k="${key}" value="${esc(s)}"${dis}></span>`;
+  } else {
+    const breit = /^String/.test(def.typ) ? " breit" : "";
+    ctl = `<span class="nu"><input type="text" class="${breit}" data-k="${key}" value="${esc(t)}"${dis}><i>${esc(def.einheit ?? "")}</i></span>`;
+  }
+  return `<div class="r${chg ? " chg" : ""}" title="${tip}"><span>${label}</span>${reset}${ctl}</div>`;
+}
+

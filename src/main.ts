@@ -8,7 +8,8 @@ import * as THREE from "three";
 import { Kalibrierfenster, TestBlock } from "./kalibrieren";
 import { Farbschema, Lage, SCHEMA_NAMEN, Schicht, TEIL_FARBEN, TYP_FARBEN, TYP_NAMEN, TeilLage, TeilTyp, VERLAUF, Viewer, Werkzeug, neueLage } from "./viewer";
 import {
-  Art, Basis, Einstellungsfenster, Katalog, KatalogEintrag, ObjektQuelle, Profilstand, alsText, anzeigeWert, katalog, orcaText, passende, schema,
+  Art, Basis, Einstellungsfenster, Katalog, KatalogEintrag, ObjektQuelle, ProfilQuelle, Profilstand, alsText, katalog, orcaText, passende, schema,
+  verbindeZeilen, zeileHtml,
 } from "./einstellungen";
 
 // ------------------------------------------------------------------ Typen
@@ -318,30 +319,49 @@ async function zeigeProzess(): Promise<void> {
   zeigeWerte();
 }
 
-/** Kurzübersicht der wichtigsten Werte; ein Klick öffnet das Einstellungsfenster. */
-function zeigeWerte(): void {
-  const kv = $("werte");
+/** Wichtigste Werte als Kacheln zum direkten Bearbeiten („Einfach“); alles Weitere unter „Experte“. */
+const EINFACH_PROZESS = [
+  "layer_height", "wall_loops", "top_shell_layers", "bottom_shell_layers",
+  "sparse_infill_density", "sparse_infill_pattern", "enable_support", "support_type",
+  "brim_type", "seam_position", "ironing_type",
+];
+const KURZ: Record<string, string> = {
+  wall_loops: "Wände", top_shell_layers: "Schichten oben", bottom_shell_layers: "Schichten unten",
+  sparse_infill_density: "Infill", sparse_infill_pattern: "Füllmuster", enable_support: "Stützen", support_type: "Stützenart",
+  brim_type: "Rand (Brim)", seam_position: "Naht", ironing_type: "Bügeln",
+  nozzle_temperature: "Düse", nozzle_temperature_initial_layer: "Düse 1. Schicht", filament_flow_ratio: "Fluss",
+  filament_max_volumetric_speed: "Max. Volumenstrom",
+};
+const EINFACH_FILAMENT = ["nozzle_temperature", "nozzle_temperature_initial_layer", "filament_flow_ratio", "filament_max_volumetric_speed"];
+
+function zeigeWertKacheln(boxId: string, keys: string[], art: Art): void {
+  const box = $(boxId);
   if (!stand?.aktiv?.basisWerte) {
-    kv.innerHTML = `<span>Werte</span><span>werden geladen …</span>`;
+    box.innerHTML = `<p class="empty">Werte werden geladen …</p>`;
     return;
   }
   const s = stand.schema;
-  const zeilen: [string, string][] = [
-    ["layer_height", "Schichthöhe"],
-    ["wall_loops", "Wände"],
-    ["sparse_infill_density", "Infill"],
-    ["sparse_infill_pattern", "Füllmuster"],
-    ["enable_support", "Stützstrukturen"],
-    ["brim_type", "Rand (Brim)"],
-    ["nozzle_temperature", "Düsentemperatur"],
-  ];
-  kv.innerHTML = zeilen
-    .map(([k, l]) => `<span>${l}${stand!.geaendert(k) ? " •" : ""}</span><span>${esc(anzeigeWert(s.optionen[k], stand!.wert(k)))}</span>`)
+  const q = new ProfilQuelle(stand, art);
+  box.innerHTML = keys
+    .filter((k) => s.optionen[k])
+    .filter((k) => k !== "support_type" || alsText(stand!.wert("enable_support")) === "1")
+    .map((k) => zeileHtml(s, q, k, KURZ[k]).replace('class="r', 'class="r wk'))
     .join("");
-  const n = stand.anzahlAenderungen("prozess");
-  $("werteHinweis").textContent = n ? `${n} eigene ${n === 1 ? "Änderung" : "Änderungen"} gegenüber „${stand.aktiv.basis.prozess}“` : "";
+  // Kurze Beschriftungen in den Kacheln, ausführlicher Text bleibt im Tooltip.
+  verbindeZeilen(box, s, q, undefined, () => zeigeWerte());
 }
 
+function zeigeWerte(): void {
+  zeigeWertKacheln("werte", EINFACH_PROZESS, "prozess");
+  zeigeWertKacheln("filamentWerte", EINFACH_FILAMENT, "filament");
+  const n = stand?.aktiv?.basisWerte ? stand.anzahlAenderungen("prozess") : 0;
+  $("werteHinweis").textContent = n ? `${n} eigene ${n === 1 ? "Änderung" : "Änderungen"} gegenüber „${stand!.aktiv!.basis.prozess}“` : "";
+}
+
+$("filamentExperte").addEventListener("click", () => {
+  kalibrierung?.schliessen();
+  fenster?.oeffne("filament");
+});
 $("alleEinstellungen").addEventListener("click", () => fenster?.oeffne("prozess"));
 $("kalibrieren").addEventListener("click", () => {
   fenster?.schliessen();
@@ -470,6 +490,50 @@ async function zeigeEngine(): Promise<void> {
 
 // ------------------------------------------------------------------ 3 Modell
 
+/** Werkzeuge am ausgewählten Objekt als Kacheln; sie lösen dieselben Knöpfe aus wie die Werkzeugleiste. */
+const WERKZEUG_KACHELN: [string, string][] = [
+  ["bMov", "Verschieben"], ["bRot", "Drehen"], ["bSkal", "Skalieren"], ["bFl", "Auf Fläche"],
+  ["bCut", "Schneiden"], ["bVar", "Schichthöhe"], ["bMal", "Malen"], ["+teil", "Teil +"],
+  ["+einst", "Einstellungen"], ["bDup", "Kopie"], ["bDel", "Entfernen"],
+];
+function werkzeugKacheln(o: PlattenObjekt): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "wzk";
+  box.setAttribute("role", "group");
+  box.setAttribute("aria-label", `Werkzeuge für ${o.name}`);
+  for (const [id, name] of WERKZEUG_KACHELN) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "wz";
+    b.dataset.q = id;
+    const quelle = id.startsWith("+") ? null : document.getElementById(id);
+    const icon = id === "+teil" ? ICON_PLUS : id === "+einst" ? ICON_ZAHNRAD : (quelle?.querySelector("svg")?.outerHTML ?? "");
+    b.innerHTML = `${icon}<span>${name}</span>`;
+    b.title = quelle?.title ?? name;
+    if (quelle?.getAttribute("aria-pressed") === "true") b.setAttribute("aria-pressed", "true");
+    if (quelle instanceof HTMLButtonElement && quelle.disabled) b.disabled = true;
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (id === "+teil") teilMenue.oeffne(o, b);
+      else if (id === "+einst") oeffneObjektEinstellungen(o);
+      else quelle?.click();
+    });
+    box.append(b);
+  }
+  return box;
+}
+
+// Zustand der Werkzeugleiste (gedrückt/gesperrt) auf die Kacheln spiegeln.
+new MutationObserver(() => {
+  for (const b of document.querySelectorAll<HTMLButtonElement>(".wz[data-q]")) {
+    const q = document.getElementById(b.dataset.q!);
+    if (!(q instanceof HTMLButtonElement)) continue;
+    const an = q.getAttribute("aria-pressed") === "true";
+    if (an !== (b.getAttribute("aria-pressed") === "true")) an ? b.setAttribute("aria-pressed", "true") : b.removeAttribute("aria-pressed");
+    if (b.disabled !== q.disabled) b.disabled = q.disabled;
+  }
+}).observe(document.body, { subtree: true, attributes: true, attributeFilter: ["aria-pressed", "disabled"] });
+
 function zeigeModelle(): void {
   const box = $("modelle");
   box.replaceChildren();
@@ -504,6 +568,7 @@ function zeigeModelle(): void {
       oeffneObjektEinstellungen(o);
     }));
     box.append(t);
+    if (o.id === auswahl && auswahlTeil === null && auswahlBereich === null) box.append(werkzeugKacheln(o));
     // Teile, Bereiche und Bemalung nur am ausgewählten Objekt aufklappen (wie Orcas Objektliste).
     const offen = o.id === auswahl || mehrAuswahl.has(o.id);
     if (!offen) {
@@ -2704,6 +2769,9 @@ async function start(): Promise<void> {
       await zeigeBibliothek();
       await bibLage("zeigen", testFenster.slice(11));
     }, 1500);
+  } else if (testFenster?.startsWith("karte-")) {
+    // karte-k3 | karte-k2f | karte-k2 …: diese Karte aufklappen
+    setTimeout(() => (document.querySelector(`#${testFenster.slice(6)} .hd`) as HTMLButtonElement)?.click(), 2500);
   } else if (testFenster?.startsWith("kalibrieren")) {
     // kalibrieren | kalibrieren-grob | kalibrieren-grob-wahl
     setTimeout(async () => {
